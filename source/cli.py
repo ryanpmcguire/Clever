@@ -324,6 +324,68 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+_SUBCOMMANDS = {"init", "check", "build", "transpile", "show"}
+# The stored default flags only apply to the build-ish commands.
+_DEFAULT_FLAG_CMDS = {"transpile", "build"}
+
+
+def _defaults_command_and_flags(manifest_path: Path) -> tuple[str, list[str]]:
+    """Read the manifest's optional top-level `defaults` policy -- which command
+    the bare `clever <manifest>` shorthand runs, and which flags to apply:
+
+        "defaults": {
+          "command": "transpile",   // default: transpile
+          "jobs": 8, "config": "debug", "target": "App",
+          "no_embed": true, "run": false, "verbose": false
+        }
+    """
+    d: dict = {}
+    try:
+        d = (json.loads(manifest_path.read_text(encoding="utf-8")).get("defaults") or {})
+    except (OSError, json.JSONDecodeError):
+        pass
+    cmd = d.get("command", "transpile")
+    flags: list[str] = []
+    if cmd in _DEFAULT_FLAG_CMDS:
+        if d.get("jobs") is not None:
+            flags += ["-j", str(d["jobs"])]
+        if d.get("config"):
+            flags += ["--config", str(d["config"])]
+        if d.get("target"):
+            flags += ["--target", str(d["target"])]
+        if d.get("no_embed"):
+            flags.append("--no-embed")
+        if d.get("run"):
+            flags.append("--run")
+        if d.get("verbose"):
+            flags.append("-v")
+    return cmd, flags
+
+
+def _expand_shorthand(argv: list[str]) -> list[str]:
+    """Let `clever [<manifest>]` stand in for the manifest's default command:
+      * `clever`                       -> ./clever.json in the current directory
+      * `clever path/to/clever.json`   -> that manifest (or a dir containing one)
+    The stored `defaults` supply the command + flags; any trailing args override
+    them. A real subcommand or a leading option is passed through untouched."""
+    if argv and (argv[0] in _SUBCOMMANDS or argv[0].startswith("-")):
+        return argv
+    if not argv:
+        cand = Path("clever.json")
+        if not cand.exists():
+            return argv                     # let argparse show usage
+        manifest, rest = cand, []
+    else:
+        p = Path(argv[0])
+        if p.is_dir():
+            p = p / "clever.json"
+        if not (p.name.endswith(".json") or p.exists()):
+            return argv                     # not a manifest -> normal parsing/error
+        manifest, rest = p, argv[1:]
+    cmd, flags = _defaults_command_and_flags(manifest)
+    return [cmd, str(manifest), *flags, *rest]
+
+
 def main(argv=None) -> int:
     # Line-buffer stdout so progress is visible immediately when piped/tee'd
     # (Python block-buffers non-tty output by default).
@@ -332,6 +394,8 @@ def main(argv=None) -> int:
         sys.stderr.reconfigure(line_buffering=True)
     except (AttributeError, ValueError):
         pass
+    argv = list(sys.argv[1:] if argv is None else argv)
+    argv = _expand_shorthand(argv)
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
