@@ -313,14 +313,18 @@ def _embed_literal(data: str) -> str:
 
 def _expand_file_macro(text: str, src_dir: Path | None = None,
                        project_root: Path | None = None) -> tuple[str, list[str]]:
-    """Replay managed.hpp's `File(path)` macro. A `File("literal")` whose path
-    resolves to a real file is EMBEDDED as `Resource::FromString(<bytes>, <n>)`
-    (so resources are baked in and re-embedded when they change); anything else
-    falls back to `Resource::FromFile(__FILE__, (args))`. Returns the rewritten
-    text and the list of embedded resource file paths (for dirtiness tracking)."""
+    """Lower the managed.hpp `File(path)` marker.
+
+    DEBUG / DISK MODE (current): every `File(args)` becomes
+    `Resource::FromFile(__FILE__, (args))`, read from disk at runtime. Nothing is
+    embedded, so editing a resource needs no rebuild -- the door to hot-reload.
+    `__FILE__` is the original .ixx path (clever's `#line`), so `./`-relative
+    paths resolve next to their source. Returns the rewritten text and an empty
+    embedded-resource list (disk mode bakes nothing -> no resource build deps).
+    (Release/embed mode will instead reference generated `clever_res` units; not
+    wired yet.)"""
     masked = _mask(text)
     edits = []
-    res_paths: list[str] = []
     for m in re.finditer(r"\bFile\b", masked):
         j = m.end()
         while j < len(masked) and masked[j] in " \t\r\n":
@@ -340,18 +344,9 @@ def _expand_file_macro(text: str, src_dir: Path | None = None,
         if k >= len(masked):
             continue
         args = text[j + 1:k]
-        repl = None
-        lit = _STR_LIT_RE.match(args)
-        if lit and src_dir is not None:
-            res = _resolve_resource(lit.group(1), src_dir, project_root)
-            if res is not None:
-                data = res.read_bytes().decode("latin-1")
-                repl = f"::Rev::Core::Resource::FromString({_embed_literal(data)}, {len(data)})"
-                res_paths.append(str(res).replace("\\", "/"))
-        if repl is None:
-            repl = f"::Rev::Core::Resource::FromFile(__FILE__, ({args}))"
+        repl = f"::Rev::Core::Resource::FromFile(__FILE__, ({args}))"
         edits.append((m.start(), k + 1, repl))
-    return _apply_edits(text, edits), res_paths
+    return _apply_edits(text, edits), []
 
 
 _UNLEAK = ["interface"]  # windows.h macro that always clobbers identifiers
