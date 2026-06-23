@@ -12,6 +12,16 @@
   ],
   "main": "./extension.js",
   "contributes": {
+    "configuration": {
+      "title": "Clever",
+      "properties": {
+        "clever.script": {
+          "type": "string",
+          "default": "tools/clever/clever.py",
+          "description": "Path to clever.py. Absolute, or relative to the workspace root."
+        }
+      }
+    },
     "commands": [
       {
         "command": "clever.setCurrent",

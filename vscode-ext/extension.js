@@ -172,8 +172,14 @@ function runBuild(cwd, manifest, jobs, config) {
     ch.clear();
     ch.show(true); // reveal the channel, but don't steal editor focus
     if (diagnostics) diagnostics.clear();
+    // Where clever.py lives, from the `clever.script` setting. Relative paths
+    // resolve against the workspace root (= cwd), so the consuming project
+    // decides the layout (default: tools/clever/clever.py).
+    const cfg = vscode.workspace.getConfiguration("clever").get("script")
+      || "tools/clever/clever.py";
+    const script = path.isAbsolute(cfg) ? cfg : path.join(cwd, cfg);
     const args = [
-      "clever/clever.py", "transpile", manifest, "--no-embed",
+      script, "transpile", manifest, "--no-embed",
       "-j" + (jobs || 8),
     ];
     if (config) args.push("--config", config);
