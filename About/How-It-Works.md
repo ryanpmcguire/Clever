@@ -84,10 +84,11 @@ Everything for a build lives under `store.root = <manifest dir>/.clever[/<config
 
 Two independent layers, both of which can only ever cause **more** rebuilding when in doubt:
 
-1. **Content hashes.** Per source: re-transpile if `src_sha`, parse-flags signature, or an
-   embedded-resource hash changed. Per object: recompile if `cpp_sha`, the flags signature,
-   or any depfile header's hash changed. Link a target if any of its objects rebuilt, its
-   output is missing, or a static dependency relinked.
+1. **Content hashes.** Per source: re-transpile if `src_sha` or the parse-flags signature
+   changed. Per object: recompile if `cpp_sha`, the flags signature, or any depfile header's
+   hash changed. Link a target if any of its objects rebuilt, its output is missing, or a
+   static dependency relinked. (Resources are not a build input — they load from disk at
+   runtime; see §7.)
 2. **A structural mtime guard.** If a source is newer on disk than the artifact it should
    have produced (`.ixx` newer than `.hpp`/`.cpp`, or `.cpp`/header newer than `.obj`), it
    rebuilds regardless of hashes. This closes the "edited *during* a build" hole, where the
@@ -131,9 +132,25 @@ Effect: **clang diagnostics and the PDB reference the `.ixx` you edit**, not the
 files. Breakpoints set in `.ixx` bind; error messages point at `.ixx:line`. This is why you
 must fix the `.ixx`, never the generated file.
 
-*(Known cosmetic issue: the line-preservation can leave large blank runs in `.hpp`; and
-files that inline a resource via `File("…")` can drift after the inlined literal. Neither
-affects correctness.)*
+*(Known cosmetic issue: the line-preservation can leave large blank runs in `.hpp`; a
+`#line`-resync fix is proposed but not implemented. Doesn't affect correctness.)*
+
+---
+
+## 7. Resources (debug = disk-load)
+
+`File("path")` is the resource marker. Clever lowers it to `Resource::FromFile(__FILE__,(args))`
+— a **runtime disk read** (`./`-relative resolves next to the source via `__FILE__`/`#line`,
+else against `PROJECT_ROOT`), via the **Win32 API** (deliberately *not* `<fstream>`, which would
+pull the whole C stdio/locale UCRT surface into the link). Bytes are cached for the program's
+life and re-read when the file's mtime changes; `Resource` is a non-owning `{data,size}` view.
+
+Nothing is embedded, so editing a resource needs no rebuild (and hot-reloads on next use). The
+old atlas system (a generated `Files.ixx` module + `Create_Resource_Modules.py`) was **removed**.
+A release/embed mode (one generated `.cpp` defining each resource once, externs in a tiny `.hpp`)
+is prepped in `transpile.py` (`res_key`, `generate_resource_units`) but **not yet wired** into the
+build. Invariant: `Resource` is always a non-owning view — debug = the disk cache owns the bytes,
+release = a static literal will.
 
 ---
 

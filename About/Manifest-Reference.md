@@ -125,6 +125,10 @@ Key points:
 
 Selected with `--config <name>`. Effects:
 
+- **You must select a config to build.** The CRT (`--dependent-lib=msvcrtd`) lives here, not on
+  the base target, so a config-less `transpile ./clever.json` links no C runtime →
+  `undefined symbol: mainCRTStartup` + `__imp_` UCRT errors. Always `--config debug` (or the
+  shorthand, which applies `defaults.config`).
 - **Output isolation:** artifacts go to `.clever/<name>/` (own `xpp/`, `obj/`, `out/`, cache),
   so configs never collide.
 - **Flag application — APPEND, not override:** a config's `defines` are unioned onto the

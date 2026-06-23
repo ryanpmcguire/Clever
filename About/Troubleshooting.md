@@ -10,7 +10,7 @@ linearly.
 ## Step 1 — capture and triage
 
 ```sh
-python <clever>/clever.py transpile ./Proj/clever.json -j8 --no-embed > build.log 2>&1
+python <clever>/clever.py transpile ./Proj/clever.json --config debug -j8 --no-embed > build.log 2>&1
 
 grep -a "^FAILED:" build.log                       # which TUs failed
 grep -aoE "error: .*" build.log \
@@ -47,6 +47,15 @@ points straight at the real cause.
 ---
 
 ## Common failures and their real causes
+
+### `undefined symbol: mainCRTStartup` + a wall of `__imp_` UCRT symbols (fopen, nan, `__stdio_common_vsscanf`, …)
+
+**Cause:** you built with **no `--config`**. The CRT selection (`--dependent-lib=msvcrtd`) lives
+in the debug/release configs, not the base target, so a config-less build links no C runtime.
+The TUs compile fine (0 `FAILED:`) — it's purely a link explosion.
+**Fix:** build with **`--config debug`** (or the shorthand). This is *not* a real CRT/dependency
+problem — don't start adding `--dependent-lib`/`nodefaultlib` flags chasing it. (Confirmed red
+herring: with all source changes stashed, a config-less baseline fails identically.)
 
 ### `cannot initialize a variable of type 'LPCWSTR' … from 'LPSTR'` (and similar `IDC_*`)
 

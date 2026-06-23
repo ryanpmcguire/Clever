@@ -311,6 +311,41 @@ def _embed_literal(data: str) -> str:
     return '"' + "".join(f"\\{b:03o}" for b in raw_bytes) + '"'
 
 
+def res_key(abs_path: str) -> str:
+    """A stable, collision-free C identifier for a resource, derived purely from
+    its resolved path. Pure so the per-file rewrite (parallel transpile) and the
+    aggregated unit generation (xbuilder) independently agree on the symbol.
+    (For the not-yet-wired release/embed mode.)"""
+    import hashlib
+    p = abs_path.replace("\\", "/")
+    stem = re.sub(r"[^A-Za-z0-9]", "_", Path(p).name) or "res"
+    key = f"{stem}_{hashlib.sha1(p.encode('utf-8')).hexdigest()[:8]}"
+    return key if (key[0].isalpha() or key[0] == "_") else "r_" + key
+
+
+def generate_resource_units(resources: dict[str, str]) -> tuple[str, str]:
+    """Given {key: abs_path}, return (hpp_text, cpp_text) for the single shared
+    resource unit. The .cpp defines each resource's bytes ONCE with external
+    linkage (`extern const ... = ...` so const doesn't make it internal); the
+    .hpp only declares the externs -- no `Resource` reference, so it's order-
+    independent and trivially cheap to include everywhere.
+    (For the not-yet-wired release/embed mode.)"""
+    hpp = ["#pragma once",
+           "// clever-generated resource declarations (do not edit)",
+           "namespace clever_res {"]
+    cpp = ["// clever-generated resource definitions (do not edit)",
+           "namespace clever_res {"]
+    for key in sorted(resources):
+        data = Path(resources[key]).read_bytes().decode("latin-1")
+        hpp.append(f"    extern const unsigned char {key}[];")
+        hpp.append(f"    extern const unsigned long long {key}_size;")
+        cpp.append(f"    extern const unsigned char {key}[] = {_embed_literal(data)};")
+        cpp.append(f"    extern const unsigned long long {key}_size = {len(data)}ULL;")
+    hpp.append("}")
+    cpp.append("}")
+    return "\n".join(hpp) + "\n", "\n".join(cpp) + "\n"
+
+
 def _expand_file_macro(text: str, src_dir: Path | None = None,
                        project_root: Path | None = None) -> tuple[str, list[str]]:
     """Lower the managed.hpp `File(path)` marker.

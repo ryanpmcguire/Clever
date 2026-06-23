@@ -43,9 +43,9 @@ Clever is a Python program. The entry point is `clever.py`; the package is `sour
 
 ```sh
 # Primary build command (transpile modules -> .hpp/.cpp -> compile -> link):
-python <path-to>/clever.py transpile ./<Project>/clever.json -j8 --no-embed
+python <path-to>/clever.py transpile ./<Project>/clever.json --config debug -j8 --no-embed
 
-# Shorthand (uses the manifest's "defaults" policy, see Manifest-Reference.md):
+# Shorthand (applies the manifest's "defaults" policy, incl. its config -- see Manifest-Reference.md):
 python <path-to>/clever.py ./<Project>/clever.json
 python <path-to>/clever.py            # uses ./clever.json in the current directory
 ```
@@ -53,12 +53,14 @@ python <path-to>/clever.py            # uses ./clever.json in the current direct
 - `transpile` is the **normal build command**. It is CMake-free and module-free. Use it.
 - `build` is an **older, module-based path** (real `.pcm` BMIs). Unless you were explicitly
   told to, **do not use `build`** — use `transpile`.
+- **ALWAYS pass `--config debug`** (or use the shorthand, which applies it via `defaults`).
+  The CRT selection (`--dependent-lib=msvcrtd`) lives in the debug/release **configs**, not the
+  base target. Building with **no** `--config` produces a binary with no C runtime → the link
+  fails with `undefined symbol: mainCRTStartup` and a wall of `__imp_` UCRT symbols. That looks
+  like a real error but is **purely this mistake**. (Output goes to `.clever/<config>/`.)
 - `-j8` (or `-jN`) sets parallelism. Always pass it; cold builds are much faster.
-- `--no-embed` skips a resource-atlas pre-step. It is **the normal mode** — Clever inlines
-  resources itself during transpilation. Use `--no-embed` unless told otherwise.
-- `--config <name>` selects a named build configuration (e.g. `debug`, `release`). Output
-  goes to `.clever/<name>/` instead of `.clever/`. Only valid if the manifest declares that
-  config (see §6).
+- `--no-embed` skips a now-legacy resource pre-step (a no-op today; resources load from disk at
+  runtime — see §7). Pass it unless told otherwise.
 - `--run [--target T]` runs the exe afterward. **Do not add `--run`** unless you intend to
   launch the app (and re-read rule §1.5).
 
@@ -79,7 +81,7 @@ This is the workflow to use when asked to "make it build" or "fix the errors":
 
 1. **Build, capturing output:**
    ```sh
-   python <clever>/clever.py transpile ./Proj/clever.json -j8 --no-embed > build.log 2>&1
+   python <clever>/clever.py transpile ./Proj/clever.json --config debug -j8 --no-embed > build.log 2>&1
    ```
 2. **Check the result:** the last line is `Transpiled build OK. …` or `Transpiled build failed.`
 3. **If it failed, find the failing files and the error classes** (do not eyeball a 5000-line log):
@@ -105,7 +107,7 @@ If you changed C++ source and need to confirm it still builds, the canonical che
 transpile with no run:
 
 ```sh
-python <clever>/clever.py transpile ./Proj/clever.json --no-embed -j20
+python <clever>/clever.py transpile ./Proj/clever.json --config debug --no-embed -j20
 ```
 
 - A link-step **"permission denied" on the `.exe`** does **not** mean your code is broken —
@@ -120,9 +122,9 @@ python <clever>/clever.py transpile ./Proj/clever.json --no-embed -j20
 
 Clever is incremental on two independent layers:
 
-- **Content hashes:** a source re-transpiles only if its bytes, parse flags, or embedded
-  resources changed; an object recompiles only if its `.cpp` hash, its flags, or a header in
-  its depfile changed.
+- **Content hashes:** a source re-transpiles only if its bytes or parse flags changed; an object
+  recompiles only if its `.cpp` hash, its flags, or a header in its depfile changed. (Resources
+  are read from disk at runtime now, so editing a resource is *not* a build input — see §7.)
 - **A make-style mtime guard:** if a source is *newer on disk* than the artifact it should
   have produced, it rebuilds regardless of hashes. This exists so an edit made *during* a
   build can never be silently skipped.
@@ -134,8 +136,8 @@ Consequences for you:
 - **To force a genuine clean rebuild** (rare — only if you suspect corruption), delete the
   specific build dir:
   ```sh
-  rm -rf ./Proj/.clever            # clean rebuild of the base config
-  rm -rf ./Proj/.clever/release    # clean rebuild of just the 'release' config
+  rm -rf ./Proj/.clever/debug      # clean rebuild of just the 'debug' config
+  rm -rf ./Proj/.clever            # clean rebuild of everything (all configs)
   ```
 - A no-op build (nothing changed) should report `0 compiled`. If it keeps rebuilding things
   with no edits, that's a bug worth reporting — not something to paper over by deleting the
@@ -190,11 +192,30 @@ Other Windows leakage (the `near`/`far`/`interface` macros, `min`/`max`, the
 winsock2-vs-windows.h ordering) is handled automatically by Clever's compile prelude. You do
 not need to do anything for those, and you should not try to.
 
+### Resources are read from disk (debug mode)
+
+`File("path")` in source is the resource marker. Clever lowers it to a **runtime disk read**
+(`Resource::FromFile`), which resolves `./`-relative paths next to the source file and others
+against `PROJECT_ROOT`, reads via the Win32 API, and caches the bytes for the program's life
+(`Resource` is a non-owning view). Consequences:
+
+- **Editing a resource (shader, font, svg) needs NO rebuild** — it's re-read at runtime (the
+  file even hot-reloads on its next use, since the cache re-reads on mtime change). Do not
+  rebuild to "pick up" a changed asset.
+- For resources to load at runtime, the manifest's **`PROJECT_ROOT` define must point at the
+  tree that actually contains them** (and `./`-relative ones must sit beside their `.ixx`).
+- There is **no resource embedding / atlas** anymore (that system was removed). Don't look for
+  or regenerate a `Files.ixx`/atlas — it's gone. (A release/embed mode is planned but not wired.)
+- `Resource::FromFile` must NOT use `<fstream>` — that drags the whole C stdio/locale UCRT
+  surface into the link. It uses Win32 (`CreateFileW`/`ReadFile`) on purpose; leave it that way.
+
 ---
 
 ## 8. The complete list of dumb things — do NOT do these
 
+- ❌ Build with **no `--config`**. *(CRT lives in the configs → `mainCRTStartup`/`__imp_` UCRT link errors. Pass `--config debug` or use the shorthand.)*
 - ❌ Edit a file under `.clever/` to fix a compile error. *(Fix the `.ixx`.)*
+- ❌ Rebuild to "pick up" a changed resource/shader. *(Resources read from disk at runtime — no rebuild needed.)*
 - ❌ Run `clever init` on a tuned manifest. *(It wipes `configs`/`defaults`/globs/UNICODE.)*
 - ❌ Use the `build` subcommand for a normal build. *(Use `transpile`.)*
 - ❌ Add `--run` / launch a GUI app to "verify." *(Compiling + linking is the verification.)*
