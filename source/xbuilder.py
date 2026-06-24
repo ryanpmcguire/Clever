@@ -23,6 +23,7 @@ import threading
 
 from . import transpile as tx
 from .builder import Builder
+from .source_kinds import is_module_source, module_extensions
 
 
 def _transpile_worker(task):
@@ -31,11 +32,11 @@ def _transpile_worker(task):
     threads don't help; separate processes do."""
     from pathlib import Path
     from . import transpile as _tx
-    rel, repo, xpp, mhpp, parse_args, project_root = task
+    rel, repo, xpp, mhpp, parse_args, project_root, module_exts = task
     repo = Path(repo); xpp = Path(xpp)
     mhpp = {k: Path(v) for k, v in mhpp.items()}
     pr = Path(project_root) if project_root else None
-    if rel.endswith(".ixx"):
+    if is_module_source(rel, tuple(module_exts)):
         _, cpp, res, syms = _tx.transpile(rel, repo, xpp, mhpp, parse_args)
     else:
         cpp, res, syms = _tx.transpile_impl(rel, repo, xpp, mhpp, pr)
@@ -50,6 +51,7 @@ class XBuilder(Builder):
         self.out = store.root / "out"    # Rev.lib / exe + DLLs (base link uses self.out)
         self.cpp_of: dict[str, Path] = {}
         self.jobs = jobs if jobs and jobs > 0 else (os.cpu_count() or 4)
+        self.module_exts = module_extensions(manifest)
         self._lock = threading.Lock()
         self._n = 0
         # Incremental state: previous run's hashes/deps vs this run's.
@@ -89,7 +91,7 @@ class XBuilder(Builder):
         return hashlib.sha256(("\0".join(self._base_flags(t))).encode()).hexdigest()[:16]
 
     def _cpp_path_for(self, rel: str) -> Path:
-        if rel.endswith(".ixx"):
+        if is_module_source(rel, self.module_exts):
             return tx.cpp_path(self.xpp, self.provides.get(rel), Path(rel).stem)
         return tx.impl_path(self.xpp, rel)
 
@@ -173,9 +175,10 @@ class XBuilder(Builder):
         meta: dict[str, tuple[str, str]] = {}  # rel -> (src_sha, pa_sig)
         reused = 0
         for rel in self.rels:
+            is_module = is_module_source(rel, self.module_exts)
             self.cpp_of[rel] = self._cpp_path_for(rel)
             src_sha = self._sha(self.repo / rel)
-            pa = (self._parse_args(self.target_of[rel]) + extra) if rel.endswith(".ixx") else []
+            pa = (self._parse_args(self.target_of[rel]) + extra) if is_module else []
             pa_sig = hashlib.sha256("\0".join(pa).encode()).hexdigest()[:16]
             meta[rel] = (src_sha, pa_sig)
             prev = self.prev["files"].get(rel)
@@ -188,17 +191,17 @@ class XBuilder(Builder):
             # ALWAYS re-transpile -- even if src_sha "matches". This closes the
             # race where a file edited *during* a build leaves the cache recording
             # a sha for artifacts that were actually generated from older bytes.
-            arts = [cpp] + ([hpp] if rel.endswith(".ixx") else [])
+            arts = [cpp] + ([hpp] if is_module else [])
             src_mtime = self._mtime(self.repo / rel)
             mtime_ok = all(a.exists() and src_mtime <= self._mtime(a) for a in arts)
             if (prev and prev.get("src_sha") == src_sha and prev.get("pa") == pa_sig
                     and res_ok and cpp.exists()
-                    and (not rel.endswith(".ixx") or hpp.exists())
+                    and (not is_module or hpp.exists())
                     and mtime_ok):
                 self.cur["files"][rel] = prev  # unchanged: reuse artifacts + hashes
                 reused += 1
                 continue
-            tasks.append((rel, str(self.repo), str(self.xpp), mhpp_str, pa, project_root))
+            tasks.append((rel, str(self.repo), str(self.xpp), mhpp_str, pa, project_root, self.module_exts))
 
         print(f"[1/3] Transpiling: {len(tasks)} changed, {reused} reused (-j{self.jobs})...")
 
@@ -207,7 +210,7 @@ class XBuilder(Builder):
                 print(f"  [{i:>3}/{len(tasks)}] XPP {rel}")
                 # The files were just rewritten -> drop any cached hashes.
                 self._sha_cache.pop(str(self.cpp_of[rel]), None)
-                hpp = self.cpp_of[rel].with_suffix(".hpp") if rel.endswith(".ixx") else None
+                hpp = self.cpp_of[rel].with_suffix(".hpp") if is_module_source(rel, self.module_exts) else None
                 if hpp:
                     self._sha_cache.pop(str(hpp), None)
                 src_sha, pa_sig = meta[rel]
@@ -269,7 +272,7 @@ class XBuilder(Builder):
             if not n2t:
                 continue
             for path in ({self.cpp_of[rel], self.cpp_of[rel].with_suffix(".hpp")}
-                         if rel.endswith(".ixx") else {self.cpp_of[rel]}):
+                         if is_module_source(rel, self.module_exts) else {self.cpp_of[rel]}):
                 if not path.exists():
                     continue
                 text = path.read_bytes().decode("latin-1")
@@ -280,7 +283,7 @@ class XBuilder(Builder):
                     n_qual += 1
             # refresh recorded hashes (qualify rewrote the files)
             fc = self.cur["files"][rel]
-            hpp = self.cpp_of[rel].with_suffix(".hpp") if rel.endswith(".ixx") else None
+            hpp = self.cpp_of[rel].with_suffix(".hpp") if is_module_source(rel, self.module_exts) else None
             fc["hpp_sha"] = self._sha(hpp) if hpp else ""
             fc["cpp_sha"] = self._sha(self.cpp_of[rel])
         if n_qual:

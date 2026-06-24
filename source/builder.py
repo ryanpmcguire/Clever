@@ -24,6 +24,8 @@ import subprocess
 from collections import deque
 from pathlib import Path
 
+from .source_kinds import is_module_source, module_extensions
+
 
 class Builder:
     def __init__(self, manifest: dict, repo: Path, store, rebuild_set: set[str],
@@ -43,6 +45,7 @@ class Builder:
         self.ar = c["ar"]
         self.ranlib = c["ranlib"]
         self.std = c["std"]
+        self.module_exts = module_extensions(manifest)
 
         # Per-file target + module graph, read from the staged digests.
         self.target_of: dict[str, dict] = {}
@@ -143,7 +146,7 @@ class Builder:
         t = self.target_of[rel]
         obj = self._obj(rel)
         obj.parent.mkdir(parents=True, exist_ok=True)
-        is_module = rel.endswith(".ixx")
+        is_module = is_module_source(rel, self.module_exts)
         mod = self.provides.get(rel)
 
         cmd = [self.cxx, *self._base_flags(t)]
@@ -180,7 +183,7 @@ class Builder:
         or older than any BMI it directly imports (mtime is a conservative
         proxy -- worst case we rebuild a BMI whose content was unchanged)."""
         mod = self.provides.get(rel)
-        if not rel.endswith(".ixx") or not mod:
+        if not is_module_source(rel, self.module_exts) or not mod:
             return False
         pcm = self._bmi(mod)
         if not pcm.exists():

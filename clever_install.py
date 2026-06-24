@@ -158,7 +158,7 @@ def link_extension() -> tuple[Path, str]:
 
 
 def update_settings(project: Path) -> None:
-    """Merge `clever.script` into the project's .vscode/settings.json."""
+    """Merge Clever settings into the project's .vscode/settings.json."""
     vs = project / ".vscode"
     vs.mkdir(exist_ok=True)
     sp = vs / "settings.json"
@@ -172,6 +172,9 @@ def update_settings(project: Path) -> None:
             return
     rel = os.path.relpath(CLEVER_PY, project).replace("\\", "/")
     data["clever.script"] = rel
+    assoc = data.setdefault("files.associations", {})
+    if isinstance(assoc, dict):
+        assoc.setdefault("*.xpp", "cpp")
     sp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     print(f"  clever.script = {rel}   (in {sp})")
 
