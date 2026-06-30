@@ -229,6 +229,111 @@ def _match_brace(masked: str, open_pos: int) -> int:
     return len(masked)
 
 
+# --- dialect imports (.xpp) ------------------------------------------------
+#
+# In an `.xpp` ("clever fork") file we accept a brace-aware, grouped/nested
+# `import` form on top of the classic `import Foo.Bar;`:
+#
+#     import Rev.Element { Event, Box, Text }     // Rev.Element.Event, .Box, .Text
+#     import Cam { App, Gui { Theme, FileSelect } } // Cam.App, Cam.Gui.Theme, ...
+#     import Rev.Element { self, Box }            // 'self' also pulls in Rev.Element
+#
+# The head before a `{` is a pure prefix; it is imported only if a member names
+# `self` (or `.`). A trailing `;` after the closing brace is optional. The form
+# is never seen by libclang -- like every other import it is blanked/rewritten
+# before parse/codegen -- so it does not need to be valid C++.
+
+DIALECT_EXTENSIONS = (".xpp",)
+
+_IMPORT_KW_RE = re.compile(r"(?m)^[ \t]*(?:export[ \t]+)?import\b")
+_DOTTED_RE = re.compile(r"[A-Za-z0-9_.:]+")
+
+
+def is_dialect_source(path) -> bool:
+    """True for files whose extension opts into the extended import syntax."""
+    from pathlib import Path as _P
+    return _P(str(path)).suffix.lower() in DIALECT_EXTENSIONS
+
+
+def _skip_ws(s: str, i: int, end: int) -> int:
+    while i < end and s[i].isspace():
+        i += 1
+    return i
+
+
+def _parse_group(masked: str, open_pos: int, prefix: str, out: list[str]) -> int:
+    """Parse a `{ ... }` member list starting at `open_pos` ('{').
+
+    Appends fully-qualified module names to `out`; returns the index just past
+    the matching `}`.
+    """
+    close = _match_brace(masked, open_pos)
+    i = open_pos + 1
+    while i < close:
+        i = _skip_ws(masked, i, close)
+        if i >= close:
+            break
+        if masked[i] == ",":
+            i += 1
+            continue
+        nm = _DOTTED_RE.match(masked, i, close)
+        if not nm:
+            i += 1
+            continue
+        name = nm.group(0)
+        i = nm.end()
+        j = _skip_ws(masked, i, close)
+        if j < close and masked[j] == "{":
+            sub = prefix if name in ("self", ".") else f"{prefix}.{name}"
+            i = _parse_group(masked, j, sub, out)
+        elif name in ("self", "."):
+            out.append(prefix)
+            i = j
+        else:
+            out.append(f"{prefix}.{name}")
+            i = j
+    return close + 1
+
+
+def parse_imports(masked: str) -> list[tuple[int, int, list[str]]]:
+    """Find every import statement (classic or grouped) in dialect source.
+
+    Returns `(start, end, modules)` spans, where `modules` is the expanded,
+    fully-qualified list the statement resolves to. `end` is exclusive.
+    """
+    results: list[tuple[int, int, list[str]]] = []
+    n = len(masked)
+    for kw in _IMPORT_KW_RE.finditer(masked):
+        start = kw.start()
+        i = _skip_ws(masked, kw.end(), n)
+        # Header-unit / quoted heads pass through as a single name.
+        if i < n and masked[i] in "<\"":
+            term = ">" if masked[i] == "<" else "\""
+            k = masked.find(term, i + 1)
+            if k == -1:
+                continue
+            head = masked[i:k + 1]
+            i = _skip_ws(masked, k + 1, n)
+            if i < n and masked[i] == ";":
+                results.append((start, i + 1, [head]))
+            continue
+        nm = _DOTTED_RE.match(masked, i)
+        if not nm:
+            continue
+        head = nm.group(0)
+        i = _skip_ws(masked, nm.end(), n)
+        if i < n and masked[i] == "{":
+            mods: list[str] = []
+            end = _parse_group(masked, i, head, mods)
+            j = _skip_ws(masked, end, n)
+            if j < n and masked[j] == ";":
+                end = j + 1
+            results.append((start, end, mods))
+        elif i < n and masked[i] == ";":
+            results.append((start, i + 1, [head]))
+    return results
+
+
 def _exported_intervals(masked: str) -> list[tuple[int, int]]:
     """Char intervals (on original offsets) that lie under an `export`."""
     intervals: list[tuple[int, int]] = []
@@ -265,8 +370,12 @@ def _exported_intervals(masked: str) -> list[tuple[int, int]]:
     return intervals
 
 
-def _demodularize(text: str, masked: str) -> tuple[str, str | None, list[str]]:
-    """Return (same-length buffer with module syntax blanked, module, imports)."""
+def _demodularize(text: str, masked: str, dialect: bool = False) -> tuple[str, str | None, list[str]]:
+    """Return (same-length buffer with module syntax blanked, module, imports).
+
+    When `dialect` is set, imports are recognized with the brace-aware grouped
+    parser (see `parse_imports`) instead of the line-anchored classic regex.
+    """
     buf = list(text)
     module: str | None = None
     imports: list[str] = []
@@ -291,12 +400,17 @@ def _demodularize(text: str, masked: str) -> tuple[str, str | None, list[str]]:
         if mm and module is None:
             module = mm.group(1)
         blank_span(m.start(), m.end())
-    for m in re.finditer(r"(?m)^[ \t]*(export[ \t]+)?import\b[^;]*;", masked):
-        seg = text[m.start():m.end()]
-        mm = re.search(r"import\s+([A-Za-z0-9_.:<>\"/ ]+?)\s*;", seg)
-        if mm:
-            imports.append(mm.group(1).strip())
-        blank_span(m.start(), m.end())
+    if dialect:
+        for start, end, mods in parse_imports(masked):
+            imports.extend(mods)
+            blank_span(start, end)
+    else:
+        for m in re.finditer(r"(?m)^[ \t]*(export[ \t]+)?import\b[^;]*;", masked):
+            seg = text[m.start():m.end()]
+            mm = re.search(r"import\s+([A-Za-z0-9_.:<>\"/ ]+?)\s*;", seg)
+            if mm:
+                imports.append(mm.group(1).strip())
+            blank_span(m.start(), m.end())
 
     # Remaining bare `export` keywords -> spaces (preserve offsets).
     for m in re.finditer(r"\bexport\b", masked):
@@ -350,7 +464,7 @@ def _full_end(cursor) -> int:
 def comprehend(source: Path, flags: list[str], std: str, extra_args: list[str]) -> Comprehension:
     raw = source.read_text(encoding="utf-8", errors="replace")
     masked = _mask(raw)
-    buf, module, imports = _demodularize(raw, masked)
+    buf, module, imports = _demodularize(raw, masked, dialect=is_dialect_source(source))
     exported = _exported_intervals(masked)
 
     def is_exported(off: int) -> bool:

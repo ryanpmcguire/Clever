@@ -33,7 +33,9 @@ from pathlib import Path
 
 import clang.cindex as cx
 
-from .comprehension import _mask, _match_brace, _demodularize  # offset-preserving helpers
+from .comprehension import (  # offset-preserving helpers
+    _mask, _match_brace, _demodularize, parse_imports, is_dialect_source,
+)
 
 _INDEX = cx.Index.create()
 
@@ -66,6 +68,36 @@ def impl_path(xpp_root: Path, rel: str) -> Path:
     return xpp_root / "_impl" / tail.lstrip("/")
 
 
+def _include_for(dep: str, module_hpp: dict[str, Path]) -> str:
+    hpp = module_hpp.get(dep)
+    return (f'#include "{str(hpp).replace(chr(92), "/")}"' if hpp
+            else f"// [clever] unresolved import {dep}")
+
+
+def _dialect_import_edits(masked: str, raw: str, src: Path,
+                          module_hpp: dict[str, Path]) -> list[tuple[int, int, str]]:
+    """Edits turning grouped/classic `.xpp` imports into `#include`s.
+
+    A grouped statement may span several physical lines and expand to a
+    different number of `#include`s, so a `#line` directive is appended to
+    resync the compiler (keeping diagnostics/PDB pointing at the `.xpp`).
+    """
+    edits: list[tuple[int, int, str]] = []
+    abs_src = str(src).replace(chr(92), "/")
+    for start, end, mods in parse_imports(masked):
+        includes = [_include_for(d, module_hpp) for d in mods] or \
+            ["// [clever] empty import group"]
+        repl = "\n".join(includes)
+        span_nl = masked.count("\n", start, end)
+        if span_nl or len(includes) != 1:
+            # The span's closing `}`/`;` sits on line (count+1); the next real
+            # source line is the one after it, which the directive must label.
+            next_line = raw.count("\n", 0, end) + 2
+            repl += f'\n#line {next_line} "{abs_src}"'
+        edits.append((start, end, repl))
+    return edits
+
+
 def transpile_impl(rel: str, repo: Path, xpp_root: Path,
                    module_hpp: dict[str, Path],
                    project_root: Path | None = None) -> tuple[Path, list[str]]:
@@ -81,11 +113,11 @@ def transpile_impl(rel: str, repo: Path, xpp_root: Path,
         edits.append((m.start(), m.end(), ""))
     for m in re.finditer(r"(?m)^[ \t]*(?:export[ \t]+)?module\b[^;]*;", masked):
         edits.append((m.start(), m.end(), ""))
-    for m in re.finditer(r"(?m)^[ \t]*(?:export[ \t]+)?import[ \t]+([A-Za-z0-9_.:]+)[ \t]*;", masked):
-        hpp = module_hpp.get(m.group(1))
-        repl = (f'#include "{str(hpp).replace(chr(92), "/")}"' if hpp
-                else f"// [clever] unresolved import {m.group(1)}")
-        edits.append((m.start(), m.end(), repl))
+    if is_dialect_source(rel):
+        edits += _dialect_import_edits(masked, raw, src, module_hpp)
+    else:
+        for m in re.finditer(r"(?m)^[ \t]*(?:export[ \t]+)?import[ \t]+([A-Za-z0-9_.:]+)[ \t]*;", masked):
+            edits.append((m.start(), m.end(), _include_for(m.group(1), module_hpp)))
     has_managed = bool(_MANAGED_RE.search(masked))
     if has_managed:
         for m in _MANAGED_INC_RE.finditer(masked):
@@ -594,12 +626,19 @@ def _relocations(tu, rel: str, raw: str, masked: str, src_disp: str):
         # a nested return type (e.g. `State` == `Animator::State`) resolves in
         # the class scope. Constructors/destructors/conversions have no return
         # type; free functions resolve their return type at namespace scope.
-        bl = _linedir(body_open)  # anchor the body to its original .ixx line
+        # Anchor BOTH the signature and the body to their original .ixx lines.
+        # The signature `#line` (`sl`) is essential for constructors: a
+        # member/base-initializer list lives between the params and the body, so
+        # any `__FILE__`/`__LINE__` in an initializer (e.g. the `File(...)`
+        # resource macro) must already see the source path -- not the generated
+        # .cpp -- before the body anchor (`bl`) takes over.
+        sl = _linedir(decl_start)  # anchor the signature + initializer list
+        bl = _linedir(body_open)   # anchor the body to its original .ixx line
         if ret and cls_chain and c.kind == cx.CursorKind.CXX_METHOD:
-            definition = f"auto {qual}{name_to_params}{sep} -> {ret}{bl}{body}"
+            definition = f"{sl}auto {qual}{name_to_params}{sep} -> {ret}{bl}{body}"
         else:
             head = (ret + " ") if ret else ""
-            definition = f"{head}{qual}{name_to_params}{sep}{bl}{body}"
+            definition = f"{sl}{head}{qual}{name_to_params}{sep}{bl}{body}"
 
         out.append({
             "start": decl_start, "end": body_close + 1,
@@ -651,7 +690,8 @@ def transpile(rel: str, repo: Path, xpp_root: Path, module_hpp: dict[str, Path],
     utf8 = src.read_bytes()
     raw = utf8.decode("latin-1")
     masked = _mask(raw)
-    buf, module, imports = _demodularize(raw, masked)  # offset-preserving
+    dialect = is_dialect_source(rel)
+    buf, module, imports = _demodularize(raw, masked, dialect=dialect)  # offset-preserving
     if module is None:
         return None, None, [], []
     res_paths: list[str] = []
@@ -671,12 +711,11 @@ def transpile(rel: str, repo: Path, xpp_root: Path, module_hpp: dict[str, Path],
     for m in re.finditer(r"(?m)^[ \t]*(?:export[ \t]+)?module\b[^;]*;", masked):
         edits.append((m.start(), m.end(), ""))
     # 2) imports -> includes
-    for m in re.finditer(r"(?m)^[ \t]*(?:export[ \t]+)?import[ \t]+([A-Za-z0-9_.:]+)[ \t]*;", masked):
-        dep = m.group(1)
-        hpp = module_hpp.get(dep)
-        repl = (f'#include "{str(hpp).replace(chr(92), "/")}"' if hpp
-                else f"// [clever] unresolved import {dep}")
-        edits.append((m.start(), m.end(), repl))
+    if dialect:
+        edits += _dialect_import_edits(masked, raw, src, module_hpp)
+    else:
+        for m in re.finditer(r"(?m)^[ \t]*(?:export[ \t]+)?import[ \t]+([A-Za-z0-9_.:]+)[ \t]*;", masked):
+            edits.append((m.start(), m.end(), _include_for(m.group(1), module_hpp)))
     # 3) bare `export` keyword -> removed (namespace/struct/etc.)
     for m in re.finditer(r"\bexport\b[ \t]+", masked):
         # skip those already covered by module/import line edits
