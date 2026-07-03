@@ -211,6 +211,21 @@ def qualify_text(text: str, name_to_target: dict[str, str]) -> str:
                 k -= 1
             if text[k + 1:j + 1] in ("struct", "class", "enum", "union", "namespace", "using"):
                 continue
+            # Function DECLARATOR position: `Type name(...)` / `Type* name(...)`.
+            # Qualifying a declarator corrupts the member ("bool Ns::load(...)" inside a
+            # class body is ill-formed). Detected by: the name is followed by '(', and
+            # preceded by a type-ish token — an identifier that is not an expression
+            # keyword, or a '*'/'&' declarator. Call positions (preceded by operators or
+            # expression keywords) still qualify, which is the pass's job.
+            e = m.end()
+            while e < len(masked) and masked[e] in " \t":
+                e += 1
+            if e < len(masked) and masked[e] == "(":
+                prev_word = text[k + 1:j + 1]
+                expr_kw = ("return", "case", "goto", "throw", "new", "delete",
+                           "co_return", "co_yield", "co_await", "and", "or", "not", "xor")
+                if (prev_word and prev_word not in expr_kw) or (j >= 0 and text[j] in "*&"):
+                    continue
             edits.append((s, m.end(), f"{target}::{name}"))
     return _apply_edits(text, edits)
 
