@@ -210,14 +210,62 @@ def load(path: Path) -> dict:
     return manifest
 
 
+_TARGET_LIST_FIELDS = {
+    "include_dirs",
+    "defines",
+    "compile_flags",
+    "depends",
+    "link_libraries",
+    "link_flags",
+}
+
+
+def _apply_target_config(manifest: dict, overrides: dict) -> None:
+    """Apply validated, named per-target list overrides.
+
+    A plain field replaces the target's base list; ``<field>_add`` appends to
+    it. Replacement is essential for variant-specific link recipes: appending
+    release libraries to a target that already names debug libraries would
+    give the linker both variants.
+    """
+    if not isinstance(overrides, dict):
+        raise RuntimeError("config 'targets' must be an object keyed by target name")
+
+    targets = {t.get("name"): t for t in manifest.get("targets", [])}
+    for target_name, values in overrides.items():
+        target = targets.get(target_name)
+        if target is None:
+            raise RuntimeError(f"config overrides unknown target '{target_name}'")
+        if not isinstance(values, dict):
+            raise RuntimeError(f"config target '{target_name}' must be an object")
+
+        for key, value in values.items():
+            append = key.endswith("_add")
+            field = key[:-4] if append else key
+            if field not in _TARGET_LIST_FIELDS:
+                allowed = ", ".join(sorted(_TARGET_LIST_FIELDS))
+                raise RuntimeError(
+                    f"config cannot override target field '{key}'; "
+                    f"replace or append (_add) one of: {allowed}")
+            if not isinstance(value, list):
+                raise RuntimeError(
+                    f"config target '{target_name}.{key}' must be a list")
+            if append:
+                target[field] = list(target.get(field, [])) + list(value)
+            else:
+                target[field] = list(value)
+
+
 def apply_config(manifest: dict, name: str) -> None:
     """Apply a named build configuration in place. A config lives under the
     manifest's top-level `configs` map and may carry `defines` / `compile_flags`
-    (appended to every target), `link_flags` (appended to exe targets), and a
+    (appended to every target), `link_flags` (appended to exe targets), a
     `compiler` object (merged over the global one, e.g. a cross-compiler for an
-    'apple' config). Artifacts are isolated per config by the caller, which
-    points the build dir at `.clever/<name>` -- so each config keeps its own
-    objects and cache and never disturbs another.
+    'apple' config), and a `targets` map of per-target list overrides. A target
+    field replaces its base value; the `_add` form appends instead. Artifacts
+    are isolated per config by the caller, which points the build dir at
+    `.clever/<name>` -- so each config keeps its own objects and cache and never
+    disturbs another.
 
     With no `configs` map, the name selects only the output folder (no flag
     changes). With a `configs` map, an unknown name is an error (typo guard)."""
@@ -230,6 +278,8 @@ def apply_config(manifest: dict, name: str) -> None:
             f"config '{name}' not found; available: {', '.join(sorted(configs)) or '(none)'}")
     if cfg.get("compiler"):
         manifest.setdefault("compiler", {}).update(cfg["compiler"])
+    if "targets" in cfg:
+        _apply_target_config(manifest, cfg["targets"])
     add_def = cfg.get("defines", [])
     add_cf = cfg.get("compile_flags", [])
     add_lf = cfg.get("link_flags", [])

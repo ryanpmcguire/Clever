@@ -2,7 +2,7 @@
   "name": "clever-vscode",
   "displayName": "Clever",
   "description": "Build clever projects with output in a dedicated Clever channel; F5 builds then debugs.",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "publisher": "creative3d",
   "engines": { "vscode": "^1.75.0" },
   "categories": ["Other"],

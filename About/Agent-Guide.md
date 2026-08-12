@@ -54,7 +54,10 @@ python <path-to>/clever.py            # uses ./clever.json in the current direct
 - `build` is an **older, module-based path** (real `.pcm` BMIs). Unless you were explicitly
   told to, **do not use `build`** — use `transpile`.
 - **ALWAYS pass `--config debug`** (or use the shorthand, which applies it via `defaults`).
-  The CRT selection (`--dependent-lib=msvcrtd`) lives in the debug/release **configs**, not the
+  The CRT selection (`--dependent-lib=msvcrtd` or `msvcrt`) lives in the debug/release
+  **configs**. Configs may also carry a `targets` map: supported target list fields replace
+  their base value, while a field ending in `_add` appends. Use this for mutually exclusive
+  debug/release dependency libraries. The CRT selection does not live in the
   base target. Building with **no** `--config` produces a binary with no C runtime → the link
   fails with `undefined symbol: mainCRTStartup` and a wall of `__imp_` UCRT symbols. That looks
   like a real error but is **purely this mistake**. (Output goes to `.clever/<config>/`.)

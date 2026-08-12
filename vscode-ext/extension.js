@@ -25,6 +25,7 @@ let ctx;            // extension context (for workspaceState persistence)
 
 const PINNED_KEY = "clever.currentManifest";
 const CONFIG_KEY = "clever.currentConfig";   // selected build config (or "" = base)
+const LAUNCH_CONFIG_KEY = "clever.launchConfig"; // last cleverConfig seen in launch.json
 
 // clang diagnostic line: "<path>:<line>:<col>: error|warning: <message>".
 // The leading drive colon (C:\...) is skipped because it isn't followed by
@@ -297,14 +298,22 @@ function activate(context) {
           "Clever: no current project to debug — run 'Clever: Set Current'.");
         return undefined;
       }
-      // Target precedence: the command-selected config (workspaceState) wins;
-      // on first use it's seeded from the launch config's cleverConfig default.
+      // A status-bar selection persists between F5 runs, but an edit (or switch)
+      // to a launch configuration's cleverConfig must take effect. Remember the
+      // last launch value so we can distinguish such a change from a target the
+      // user deliberately selected through "Clever: Change Target".
       let cfg = ctx.workspaceState.get(CONFIG_KEY);
-      if (cfg === undefined) {
-        cfg = config.cleverConfig || "";
+      const hasLaunchConfig = Object.prototype.hasOwnProperty.call(config, "cleverConfig");
+      const launchConfig = hasLaunchConfig ? (config.cleverConfig || "") : undefined;
+      const previousLaunchConfig = ctx.workspaceState.get(LAUNCH_CONFIG_KEY);
+      if (hasLaunchConfig &&
+          (previousLaunchConfig === undefined || previousLaunchConfig !== launchConfig)) {
+        cfg = launchConfig;
         await ctx.workspaceState.update(CONFIG_KEY, cfg);
+        await ctx.workspaceState.update(LAUNCH_CONFIG_KEY, launchConfig);
         updateStatus();
       }
+      if (cfg === undefined) cfg = "";
       if (cfg && !manifestConfigs(manifest).includes(cfg)) cfg = "";  // not in this project
       const ok = await runBuild(workspaceRoot(folder), manifest, config.cleverJobs,
                                 cfg || undefined);

@@ -119,7 +119,16 @@ Key points:
 ```jsonc
 "configs": {
   "debug":   { "defines": ["DEBUG","_DEBUG"], "compile_flags": ["-O0","-g","-Xclang","-gcodeview","-Xclang","--dependent-lib=msvcrtd"] },
-  "release": { "defines": ["NDEBUG","_DEBUG"], "compile_flags": ["-O3","-g","-Xclang","-gcodeview","-Xclang","--dependent-lib=msvcrtd"] }
+  "release": {
+    "defines": ["NDEBUG"],
+    "compile_flags": ["-O3","-g","-Xclang","-gcodeview","-Xclang","--dependent-lib=msvcrt"],
+    "targets": {
+      "App": {
+        "link_libraries": ["vcpkg_installed/x64-windows/lib/Dependency.lib"],
+        "link_flags_add": ["-s"]
+      }
+    }
+  }
 }
 ```
 
@@ -134,10 +143,16 @@ Selected with `--config <name>`. Effects:
 - **Flag application — APPEND, not override:** a config's `defines` are unioned onto the
   target's; its `compile_flags` are concatenated **after** the target's; its `link_flags` are
   appended to exe targets; a `compiler` object is merged over the global compiler.
+- **Per-target overrides:** a config's `targets` object is keyed by target name. The list
+  fields `include_dirs`, `defines`, `compile_flags`, `depends`, `link_libraries`, and
+  `link_flags` replace the base target field. Add `_add` to append instead, for example
+  `link_libraries_add`. Unknown targets, fields, and non-list values are errors. This is how
+  debug/release variants select mutually exclusive dependency libraries without passing both
+  variants to the linker.
 - Because it appends, **a config cannot remove a target flag.** Keep the target neutral and
-  let configs own the differences. For "last-wins" flags (`-O`) the config wins; for additive
-  ones (`-g`, `--dependent-lib`) the target's value persists, which is why it must not carry
-  variant-specific ones.
+  let configs own the differences, or use a per-target replacement. For "last-wins" flags
+  (`-O`) the config wins; for additive ones (`-g`, `--dependent-lib`) the target's value
+  persists, which is why it must not carry variant-specific ones.
 
 **Behavioral notes (don't get surprised):**
 
