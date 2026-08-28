@@ -31,12 +31,27 @@ This is the exhaustive field reference. For the *philosophy* of how `configs` co
   "cxx":    "…/clang.exe",
   "ar":     "…/llvm-ar.exe",
   "ranlib": "…/llvm-ranlib.exe",
-  "std":    "c++23"
+  "std":    "c++23",
+
+  // Optional driver policy. Omitting these preserves Clever's historical
+  // Windows/clang behavior. Set them explicitly for another GNU-style driver.
+  "transpile_flags": ["-DNOMINMAX"],
+  "force_includes": ["winsock2.h", "windows.h", "commctrl.h"],
+  "link_prelude": ["-nostartfiles", "-nostdlib"],
+  "link_postlude": ["-Xlinker", "/MANIFEST:EMBED",
+                     "-Xlinker", "/version:0.0"]
 }
 ```
 
 The toolchain. `cxx` drives both compile and link. `ar`/`ranlib` archive static libraries.
 A `config` may override individual `compiler` fields (e.g. a cross-compiler).
+
+`transpile_flags` are appended when Clever parses and classically compiles transpiled
+sources. `force_includes` names headers passed as repeated `-include <header>` pairs during
+classic compilation. `link_prelude` is placed immediately after the compiler command;
+`link_postlude` is placed after the output/PDB/import-library arguments. Supplying empty
+lists disables the Windows defaults, which is appropriate for GNU-style cross-compilers
+such as `avr-g++`.
 
 ## `comprehend`
 

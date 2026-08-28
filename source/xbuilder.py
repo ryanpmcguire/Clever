@@ -52,6 +52,16 @@ class XBuilder(Builder):
         self.cpp_of: dict[str, Path] = {}
         self.jobs = jobs if jobs and jobs > 0 else (os.cpu_count() or 4)
         self.module_exts = module_extensions(manifest)
+        compiler = manifest["compiler"]
+        # These defaults preserve the Windows/clang behavior existing
+        # manifests rely on. Cross-toolchain manifests can explicitly provide
+        # empty lists or their own flags/includes.
+        self.transpile_flags = list(compiler.get(
+            "transpile_flags", ["-DNOMINMAX"]
+        ))
+        self.force_includes = list(compiler.get(
+            "force_includes", ["winsock2.h", "windows.h", "commctrl.h"]
+        ))
         self._lock = threading.Lock()
         self._n = 0
         # Incremental state: previous run's hashes/deps vs this run's.
@@ -125,10 +135,8 @@ class XBuilder(Builder):
     # shell pieces of windows.h that CAM's GUI needs -- LPMSG, DLGPROC, etc.
     # The winsock1-vs-winsock2 clash it guarded against is confined to Rev's
     # socket TUs, which include <winsock2.h> before any windows.h themselves.)
-    _LEAK_GUARD = ["-DNOMINMAX"]
-
     def _base_flags(self, t: dict) -> list[str]:
-        return super()._base_flags(t) + self._LEAK_GUARD
+        return super()._base_flags(t) + self.transpile_flags
 
     def _parse_args(self, t: dict) -> list[str]:
         fl = []
@@ -142,7 +150,7 @@ class XBuilder(Builder):
             if cf[i] == "-isystem" and i + 1 < len(cf):
                 fl += ["-isystem", cf[i + 1]]; i += 2; continue
             i += 1
-        return fl + self._LEAK_GUARD + ["-x", "c++", "-std=" + self.std]
+        return fl + self.transpile_flags + ["-x", "c++", "-std=" + self.std]
 
     # -- stage: transpile everything --------------------------------------
 
@@ -336,9 +344,6 @@ class XBuilder(Builder):
     # (propagated into consumers via File.win.hpp) need HIMAGELIST/TBBUTTON from
     # it. In module-world each module's global fragment arranged this ordering;
     # flattening loses it, so we restore a small curated prelude here.
-    _FORCE_INC = ["-include", "winsock2.h", "-include", "windows.h",
-                  "-include", "commctrl.h"]
-
     def _compile_classic(self, rel: str, flags_sig: str, total: int = 0) -> bool:
         t = self.target_of[rel]
         cpp = self.cpp_of.get(rel)
@@ -347,7 +352,9 @@ class XBuilder(Builder):
         obj = self._obj(rel)
         obj.parent.mkdir(parents=True, exist_ok=True)
         dep = Path(str(obj) + ".d")
-        cmd = [self.cxx, *self._base_flags(t), *self._FORCE_INC,
+        forced = [arg for header in self.force_includes
+                  for arg in ("-include", header)]
+        cmd = [self.cxx, *self._base_flags(t), *forced,
                "-x", "c++", "-MMD", "-MF", str(dep),
                "-c", str(cpp), "-o", str(obj)]
         self._tick(total, f"CXX {t['name']}/{Path(rel).name}")
@@ -380,7 +387,8 @@ class XBuilder(Builder):
 
         # Decide which objects are actually dirty (content + header propagation).
         def fsig(r: str) -> str:
-            return flags_sig[self.target_of[r]["name"]] + "|" + "".join(self._FORCE_INC)
+            return (flags_sig[self.target_of[r]["name"]] + "|"
+                    + "\0".join(self.force_includes))
         todo = [r for r in self.rels if self._obj_dirty(r, fsig(r))]
         # Carry forward cache for objects we are NOT rebuilding.
         for r in self.rels:

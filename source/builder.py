@@ -45,6 +45,18 @@ class Builder:
         self.ar = c["ar"]
         self.ranlib = c["ranlib"]
         self.std = c["std"]
+        # Keep Clever's historical Windows/clang link recipe as the default,
+        # while allowing a manifest to replace it completely for another
+        # compiler driver (for example avr-g++).
+        self.link_prelude = list(c.get(
+            "link_prelude", ["-nostartfiles", "-nostdlib"]
+        ))
+        self.link_postlude = list(c.get(
+            "link_postlude", [
+                "-Xlinker", "/MANIFEST:EMBED",
+                "-Xlinker", "/version:0.0",
+            ]
+        ))
         self.module_exts = module_extensions(manifest)
 
         # Per-file target + module graph, read from the staged digests.
@@ -283,14 +295,14 @@ class Builder:
         rsp = self.out / (t["name"] + ".link.rsp")
         rsp.write_text("\n".join(s.replace("\\", "/") for s in rsp_lines), encoding="utf-8")
 
-        cmd = [self.cxx, "-nostartfiles", "-nostdlib",
+        cmd = [self.cxx, *self.link_prelude,
                *t.get("compile_flags", []), *t.get("link_flags", []),
-               f"@{rsp}", "-o", str(out), "-Xlinker", "/MANIFEST:EMBED"]
+               f"@{rsp}", "-o", str(out)]
         if t.get("implib"):
             cmd += ["-Xlinker", f"/implib:{self.out / t['implib'].replace(chr(92), '/')}"]
         if t.get("pdb"):
             cmd += ["-Xlinker", f"/pdb:{self.out / t['pdb'].replace(chr(92), '/')}"]
-        cmd += ["-Xlinker", "/version:0.0"]
+        cmd += self.link_postlude
 
         print(f"  LINK {t['output']}")
         if self.verbose:
