@@ -42,6 +42,8 @@ class Builder:
         self.out = store.root / "out"
         c = manifest["compiler"]
         self.cxx = c["cxx"]
+        self.cc = c.get("cc", self.cxx)
+        self.asm = c.get("asm", self.cc)
         self.ar = c["ar"]
         self.ranlib = c["ranlib"]
         self.std = c["std"]
@@ -141,14 +143,36 @@ class Builder:
 
     # -- compile -----------------------------------------------------------
 
-    def _base_flags(self, t: dict) -> list[str]:
+    @staticmethod
+    def _source_language(rel: str) -> str:
+        suffix = Path(rel).suffix
+        if suffix == ".c":
+            return "c"
+        if suffix.lower() in {".s", ".asm"}:
+            return "asm"
+        return "c++"
+
+    def _compiler_for(self, rel: str) -> str:
+        language = self._source_language(rel)
+        if language == "c":
+            return self.cc
+        if language == "asm":
+            return self.asm
+        return self.cxx
+
+    def _base_flags(self, t: dict, rel: str | None = None) -> list[str]:
         fl = []
         for d in t.get("defines", []):
             fl.append("-D" + d)
         for inc in t.get("include_dirs", []):
             fl.append("-I" + str(self.repo / inc))
         fl += t.get("compile_flags", [])
-        fl.append("-std=" + self.std)
+        if rel is not None:
+            language = self._source_language(rel)
+            field = {"c": "c_compile_flags", "c++": "cxx_compile_flags", "asm": "asm_compile_flags"}[language]
+            fl += t.get(field, [])
+        if rel is None or self._source_language(rel) == "c++":
+            fl.append("-std=" + self.std)
         return fl
 
     def _needs(self, rel: str) -> bool:
@@ -161,7 +185,7 @@ class Builder:
         is_module = is_module_source(rel, self.module_exts)
         mod = self.provides.get(rel)
 
-        cmd = [self.cxx, *self._base_flags(t)]
+        cmd = [self._compiler_for(rel), *self._base_flags(t, rel)]
         if is_module and mod:
             bmi = self._bmi(mod)
             bmi.parent.mkdir(parents=True, exist_ok=True)
@@ -171,7 +195,8 @@ class Builder:
                 cmd.append(f"-fmodule-file={m}={self._bmi(m)}")
         cmd += ["-o", str(obj), "-c", str(self.repo / rel)]
 
-        print(f"  CXX  {label or (t['name'] + '/' + Path(rel).name)}")
+        language = self._source_language(rel).upper()
+        print(f"  {language:<4} {label or (t['name'] + '/' + Path(rel).name)}")
         if self.verbose:
             print("       " + " ".join(cmd))
         p = subprocess.run(cmd, capture_output=True, text=True, cwd=str(self.repo))
@@ -293,7 +318,10 @@ class Builder:
         # clang/lld read response files with GNU quoting, where a backslash is
         # an escape character -- so Windows paths MUST use forward slashes here.
         rsp = self.out / (t["name"] + ".link.rsp")
-        rsp.write_text("\n".join(s.replace("\\", "/") for s in rsp_lines), encoding="utf-8")
+        def rsp_arg(value: str) -> str:
+            value = value.replace("\\", "/")
+            return f'"{value}"' if any(ch.isspace() for ch in value) else value
+        rsp.write_text("\n".join(rsp_arg(s) for s in rsp_lines), encoding="utf-8")
 
         cmd = [self.cxx, *self.link_prelude,
                *t.get("compile_flags", []), *t.get("link_flags", []),

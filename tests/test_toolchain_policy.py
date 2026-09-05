@@ -54,6 +54,22 @@ class ToolchainPolicyTests(unittest.TestCase):
             self.assertEqual(xbuilder.transpile_flags, [])
             self.assertEqual(xbuilder.force_includes, [])
 
+    def test_mixed_language_compilers_are_selected_by_source_suffix(self) -> None:
+        overrides = {
+            "cc": "arm-none-eabi-gcc",
+            "cxx": "arm-none-eabi-g++",
+            "asm": "arm-none-eabi-gcc",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = SimpleNamespace(root=root / ".clever", read=lambda *_: None)
+            builder = Builder(manifest(overrides), root, store, set())
+
+            self.assertEqual(builder._compiler_for("main.cpp"), "arm-none-eabi-g++")
+            self.assertEqual(builder._compiler_for("hal.c"), "arm-none-eabi-gcc")
+            self.assertEqual(builder._compiler_for("startup.s"), "arm-none-eabi-gcc")
+            self.assertNotIn("-std=c++17", builder._base_flags({}, "hal.c"))
+
 
 if __name__ == "__main__":
     unittest.main()

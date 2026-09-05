@@ -96,9 +96,15 @@ class XBuilder(Builder):
         self._sha_cache[key] = h
         return h
 
-    def _flags_sig(self, t: dict) -> str:
+    def _flags_sig(self, t: dict, rel: str) -> str:
         import hashlib
-        return hashlib.sha256(("\0".join(self._base_flags(t))).encode()).hexdigest()[:16]
+        values = [self._compiler_for(rel), *self._base_flags(t, rel)]
+        return hashlib.sha256(("\0".join(values)).encode()).hexdigest()[:16]
+
+    @staticmethod
+    def _is_passthrough_source(rel: str) -> bool:
+        """C and assembly inputs must retain their native language and suffix."""
+        return Path(rel).suffix.lower() in {".c", ".s", ".asm"}
 
     def _cpp_path_for(self, rel: str) -> Path:
         if is_module_source(rel, self.module_exts):
@@ -135,8 +141,8 @@ class XBuilder(Builder):
     # shell pieces of windows.h that CAM's GUI needs -- LPMSG, DLGPROC, etc.
     # The winsock1-vs-winsock2 clash it guarded against is confined to Rev's
     # socket TUs, which include <winsock2.h> before any windows.h themselves.)
-    def _base_flags(self, t: dict) -> list[str]:
-        return super()._base_flags(t) + self.transpile_flags
+    def _base_flags(self, t: dict, rel: str | None = None) -> list[str]:
+        return super()._base_flags(t, rel) + self.transpile_flags
 
     def _parse_args(self, t: dict) -> list[str]:
         fl = []
@@ -184,7 +190,8 @@ class XBuilder(Builder):
         reused = 0
         for rel in self.rels:
             is_module = is_module_source(rel, self.module_exts)
-            self.cpp_of[rel] = self._cpp_path_for(rel)
+            passthrough = self._is_passthrough_source(rel)
+            self.cpp_of[rel] = self.repo / rel if passthrough else self._cpp_path_for(rel)
             src_sha = self._sha(self.repo / rel)
             pa = (self._parse_args(self.target_of[rel]) + extra) if is_module else []
             pa_sig = hashlib.sha256("\0".join(pa).encode()).hexdigest()[:16]
@@ -199,6 +206,12 @@ class XBuilder(Builder):
             # ALWAYS re-transpile -- even if src_sha "matches". This closes the
             # race where a file edited *during* a build leaves the cache recording
             # a sha for artifacts that were actually generated from older bytes.
+            if passthrough:
+                self.cur["files"][rel] = {
+                    "src_sha": src_sha, "pa": pa_sig, "symbols": [],
+                    "hpp_sha": "", "cpp_sha": src_sha, "res_deps": {},
+                }
+                continue
             arts = [cpp] + ([hpp] if is_module else [])
             src_mtime = self._mtime(self.repo / rel)
             mtime_ok = all(a.exists() and src_mtime <= self._mtime(a) for a in arts)
@@ -354,10 +367,14 @@ class XBuilder(Builder):
         dep = Path(str(obj) + ".d")
         forced = [arg for header in self.force_includes
                   for arg in ("-include", header)]
-        cmd = [self.cxx, *self._base_flags(t), *forced,
-               "-x", "c++", "-MMD", "-MF", str(dep),
+        passthrough = self._is_passthrough_source(rel)
+        compiler = self._compiler_for(rel)
+        language_args = [] if passthrough else ["-x", "c++"]
+        cmd = [compiler, *self._base_flags(t, rel), *forced,
+               *language_args, "-MMD", "-MF", str(dep),
                "-c", str(cpp), "-o", str(obj)]
-        self._tick(total, f"CXX {t['name']}/{Path(rel).name}")
+        label = self._source_language(rel).upper()
+        self._tick(total, f"{label} {t['name']}/{Path(rel).name}")
         if self.verbose:
             print("       " + " ".join(cmd))
         p = subprocess.run(cmd, capture_output=True, text=True, cwd=str(self.repo))
@@ -383,11 +400,9 @@ class XBuilder(Builder):
         self.transpile_all()
         total = len(self.rels)
         self._n = 0
-        flags_sig = {t["name"]: self._flags_sig(t) for t in self.manifest["targets"]}
-
         # Decide which objects are actually dirty (content + header propagation).
         def fsig(r: str) -> str:
-            return (flags_sig[self.target_of[r]["name"]] + "|"
+            return (self._flags_sig(self.target_of[r], r) + "|"
                     + "\0".join(self.force_includes))
         todo = [r for r in self.rels if self._obj_dirty(r, fsig(r))]
         # Carry forward cache for objects we are NOT rebuilding.
