@@ -60,6 +60,18 @@ class Builder:
             ]
         ))
         self.module_exts = module_extensions(manifest)
+        self.module_aliases = dict(manifest.get("module_aliases", {}))
+
+        def resolve_module(module: str) -> str:
+            seen = set()
+            while module in self.module_aliases:
+                if module in seen:
+                    raise RuntimeError(f"module alias cycle involving '{module}'")
+                seen.add(module)
+                module = self.module_aliases[module]
+            return module
+
+        self.resolve_module = resolve_module
 
         # Per-file target + module graph, read from the staged digests.
         self.target_of: dict[str, dict] = {}
@@ -75,9 +87,14 @@ class Builder:
             d = self._digests.get(rel) or store.read(rel, "digest") or {}
             mod = d.get("provides")
             self.provides[rel] = mod
-            self.requires[rel] = d.get("requires", [])
+            self.requires[rel] = [self.resolve_module(m) for m in d.get("requires", [])]
             if mod:
                 self.provider[mod] = rel
+
+        for logical, concrete in self.module_aliases.items():
+            provider = self.provider.get(self.resolve_module(concrete))
+            if provider:
+                self.provider[logical] = provider
 
         self.compiled: set[str] = set()
         self.failed = False

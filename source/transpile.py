@@ -49,7 +49,7 @@ _FUNC_KINDS = _MEMBER_KINDS | {cx.CursorKind.FUNCTION_DECL}
 _NS_SCOPES = {cx.CursorKind.NAMESPACE, cx.CursorKind.TRANSLATION_UNIT}
 _RECORD_KINDS = {cx.CursorKind.STRUCT_DECL, cx.CursorKind.CLASS_DECL}
 _LEADING_SPECIFIER = re.compile(r"^\s*(?:static|virtual|explicit|friend|inline)\s+")
-_STAY_INLINE = re.compile(r"\b(template|constexpr|consteval|auto|decltype)\b")
+_STAY_INLINE = re.compile(r"\b(template|constexpr|consteval|inline|auto|decltype)\b")
 
 
 def hpp_path(xpp_root: Path, module: str, stem: str) -> Path:

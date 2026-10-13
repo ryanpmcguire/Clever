@@ -192,6 +192,24 @@ the bare filename — handy for filtering platform variants:
 Globs are expanded once at load time and de-duplicated; everything downstream still sees
 a flat, deterministic path list.
 
+### Configuration-selected module aliases
+
+Transpiled builds can give a stable logical module name to a configuration-specific
+provider. Put `module_aliases` in the selected configuration:
+
+```json
+"configs": {
+  "octopus": {
+    "module_aliases": {
+      "RBAHAL.Board": "RBAHAL.Board.Octopus"
+    }
+  }
+}
+```
+
+Source code imports `RBAHAL.Board`; Clever resolves the dependency graph and generated
+header include to `RBAHAL.Board.Octopus`. Aliases may chain, but cycles are rejected.
+
 ---
 
 ## VSCode integration

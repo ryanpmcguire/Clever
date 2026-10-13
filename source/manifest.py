@@ -278,6 +278,14 @@ def apply_config(manifest: dict, name: str) -> None:
             f"config '{name}' not found; available: {', '.join(sorted(configs)) or '(none)'}")
     if cfg.get("compiler"):
         manifest.setdefault("compiler", {}).update(cfg["compiler"])
+    if "module_aliases" in cfg:
+        aliases = cfg["module_aliases"]
+        if not isinstance(aliases, dict):
+            raise RuntimeError("config 'module_aliases' must be an object")
+        for logical, concrete in aliases.items():
+            if not isinstance(logical, str) or not isinstance(concrete, str):
+                raise RuntimeError("module aliases must map strings to strings")
+        manifest.setdefault("module_aliases", {}).update(aliases)
     if "targets" in cfg:
         _apply_target_config(manifest, cfg["targets"])
     add_def = cfg.get("defines", [])

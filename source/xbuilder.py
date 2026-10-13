@@ -170,6 +170,10 @@ class XBuilder(Builder):
     def transpile_all(self) -> None:
         digests = {rel: {"provides": self.provides.get(rel)} for rel in self.rels}
         mhpp = tx.build_module_hpp_map(digests, self.xpp)
+        for logical, concrete in self.module_aliases.items():
+            concrete = self.resolve_module(concrete)
+            if concrete in mhpp:
+                mhpp[logical] = mhpp[concrete]
         mhpp_str = {k: str(v) for k, v in mhpp.items()}
         total = len(self.rels)
         extra = self.manifest.get("comprehend", {}).get("extra_args", [])
@@ -417,15 +421,30 @@ class XBuilder(Builder):
             return False
 
         # Link a target if any of its objects was (re)built, its output is
-        # missing, or a static dependency relinked.
+        # missing, a static dependency relinked, or a previously compiled
+        # object is newer than the output. The freshness check is essential
+        # after a failed link: object compilation is valid and cached, but the
+        # older output must still be replaced on the next build.
         print("[3/3] Linking...")
         recompiled = set(self.compiled)
         relinked = set()
+        targets_by_name = {target["name"]: target for target in self.manifest["targets"]}
         for t in sorted(self.manifest["targets"], key=lambda x: 0 if x["kind"] == "static" else 1):
             out = self._target_output(t)
             touched = any(r in recompiled for r in t["sources"])
             dep_relinked = any(d in relinked for d in t.get("depends", []))
-            if not (touched or dep_relinked or not out.exists()):
+            output_mtime = self._mtime(out)
+            object_newer = any(
+                self._mtime(self._obj(r)) > output_mtime for r in t["sources"]
+            )
+            dependency_newer = any(
+                dependency in targets_by_name and
+                self._mtime(self._target_output(targets_by_name[dependency])) > output_mtime
+                for dependency in t.get("depends", [])
+            )
+            if not (
+                touched or dep_relinked or object_newer or dependency_newer or not out.exists()
+            ):
                 continue
             ok = self._link_static(t) if t["kind"] == "static" else self._link_exe(t)
             if not ok:

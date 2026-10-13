@@ -15,6 +15,9 @@ class ApplyConfigTests(unittest.TestCase):
                     "defines": ["NDEBUG"],
                     "compile_flags": ["-O3"],
                     "link_flags": ["-s"],
+                    "module_aliases": {
+                        "RBAHAL.Board": "RBAHAL.Board.Test",
+                    },
                     "targets": {
                         "App": {
                             "link_libraries": ["release/TKernel.lib"],
@@ -53,6 +56,10 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertEqual(app["compile_flags"], ["-O0", "-O3"])
         self.assertEqual(app["link_flags"], ["base-link", "-s"])
         self.assertEqual(app["link_libraries"], ["release/TKernel.lib"])
+        self.assertEqual(
+            manifest["module_aliases"]["RBAHAL.Board"],
+            "RBAHAL.Board.Test",
+        )
 
     def test_config_does_not_mutate_a_separate_manifest(self) -> None:
         configured = self.manifest()
@@ -81,6 +88,12 @@ class ApplyConfigTests(unittest.TestCase):
             "link_libraries": "release/TKernel.lib"
         }
         with self.assertRaisesRegex(RuntimeError, "must be a list"):
+            apply_config(manifest, "release")
+
+    def test_module_aliases_must_be_an_object(self) -> None:
+        manifest = self.manifest()
+        manifest["configs"]["release"]["module_aliases"] = []
+        with self.assertRaisesRegex(RuntimeError, "module_aliases.*object"):
             apply_config(manifest, "release")
 
 
