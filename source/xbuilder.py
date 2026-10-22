@@ -44,8 +44,9 @@ def _transpile_worker(task):
 
 
 class XBuilder(Builder):
-    def __init__(self, manifest, repo, store, digests, verbose=False, jobs=0):
-        super().__init__(manifest, repo, store, set(), digests=digests, verbose=verbose)
+    def __init__(self, manifest, repo, store, digests, verbose=False, jobs=0, reporter=None):
+        super().__init__(manifest, repo, store, set(), digests=digests, verbose=verbose,
+                         reporter=reporter)
         self.xpp = store.root / "xpp"    # transpiled .hpp/.cpp
         self.xobj = store.root / "obj"   # object files
         self.out = store.root / "out"    # Rev.lib / exe + DLLs (base link uses self.out)
@@ -228,11 +229,15 @@ class XBuilder(Builder):
                 continue
             tasks.append((rel, str(self.repo), str(self.xpp), mhpp_str, pa, project_root, self.module_exts))
 
-        print(f"[1/3] Transpiling: {len(tasks)} changed, {reused} reused (-j{self.jobs})...")
+        if self.reporter is None:
+            print(f"[1/3] Transpiling: {len(tasks)} changed, {reused} reused (-j{self.jobs})...")
+        else:
+            self.reporter.phase("Transpiling", f"{len(tasks)} changed, {reused} reused, {self.jobs} jobs")
 
         def consume(quads):
             for i, (rel, cpp, res, syms) in enumerate(quads, 1):
-                print(f"  [{i:>3}/{len(tasks)}] XPP {rel}")
+                if self.reporter is None:
+                    print(f"  [{i:>3}/{len(tasks)}] XPP {rel}")
                 # The files were just rewritten -> drop any cached hashes.
                 self._sha_cache.pop(str(self.cpp_of[rel]), None)
                 hpp = self.cpp_of[rel].with_suffix(".hpp") if is_module_source(rel, self.module_exts) else None
@@ -254,7 +259,10 @@ class XBuilder(Builder):
         else:
             with concurrent.futures.ProcessPoolExecutor(max_workers=self.jobs) as ex:
                 consume(ex.map(_transpile_worker, tasks))
-        print(f"      transpiled into {self.xpp}")
+        if self.reporter is None:
+            print(f"      transpiled into {self.xpp}")
+        else:
+            self.reporter.complete("Transpiling", f"{len(tasks)} generated")
         self._qualify_collisions([t[0] for t in tasks])
 
     def _qualify_collisions(self, retranspiled: list[str]) -> None:
@@ -311,7 +319,7 @@ class XBuilder(Builder):
             hpp = self.cpp_of[rel].with_suffix(".hpp") if is_module_source(rel, self.module_exts) else None
             fc["hpp_sha"] = self._sha(hpp) if hpp else ""
             fc["cpp_sha"] = self._sha(self.cpp_of[rel])
-        if n_qual:
+        if n_qual and self.reporter is None:
             print(f"      qualified {len(collisions)} colliding name(s) in {n_qual} file(s)")
 
     # -- stage: classic compile -------------------------------------------
@@ -378,17 +386,25 @@ class XBuilder(Builder):
                *language_args, "-MMD", "-MF", str(dep),
                "-c", str(cpp), "-o", str(obj)]
         label = self._source_language(rel).upper()
-        self._tick(total, f"{label} {t['name']}/{Path(rel).name}")
+        if self.reporter is None:
+            self._tick(total, f"{label} {t['name']}/{Path(rel).name}")
         if self.verbose:
             print("       " + " ".join(cmd))
         p = subprocess.run(cmd, capture_output=True, text=True, cwd=str(self.repo))
         if p.returncode != 0:
             with self._lock:
-                print(f"FAILED: {rel}\n{p.stdout}\n{p.stderr}")
+                output = (p.stdout + "\n" + p.stderr).strip()
+                if self.reporter is None:
+                    print(f"FAILED: {rel}\n{output}")
+                else:
+                    self.reporter.failure("compile", rel, output)
             return False
         if p.stderr.strip():
             with self._lock:
-                print(p.stderr)
+                if self.reporter is None:
+                    print(p.stderr)
+                else:
+                    self.reporter.record("compile", rel, p.stderr, success=True)
         deps = {d: self._sha(d) for d in self._parse_depfile(dep)}
         with self._lock:
             self.compiled.add(rel)
@@ -413,7 +429,10 @@ class XBuilder(Builder):
         for r in self.rels:
             if r not in todo and r in self.prev["objs"]:
                 self.cur["objs"][r] = self.prev["objs"][r]
-        print(f"[2/3] Compiling: {len(todo)} dirty, {len(self.rels) - len(todo)} cached (-j{self.jobs})...")
+        if self.reporter is None:
+            print(f"[2/3] Compiling: {len(todo)} dirty, {len(self.rels) - len(todo)} cached (-j{self.jobs})...")
+        else:
+            self.reporter.phase("Compiling", f"{len(todo)} dirty, {len(self.rels) - len(todo)} cached, {self.jobs} jobs")
         results = self._run_pool(
             todo, lambda r: self._compile_classic(r, fsig(r), len(todo)))
         if not all(results):
@@ -425,7 +444,10 @@ class XBuilder(Builder):
         # object is newer than the output. The freshness check is essential
         # after a failed link: object compilation is valid and cached, but the
         # older output must still be replaced on the next build.
-        print("[3/3] Linking...")
+        if self.reporter is None:
+            print("[3/3] Linking...")
+        else:
+            self.reporter.phase("Linking")
         recompiled = set(self.compiled)
         relinked = set()
         targets_by_name = {target["name"]: target for target in self.manifest["targets"]}
@@ -453,4 +475,6 @@ class XBuilder(Builder):
             relinked.add(t["name"])
         self.__dict__["_relinked"] = relinked
         self._save_cache()
+        if self.reporter is not None:
+            self.reporter.complete("Linking", ", ".join(sorted(self.__dict__.get("_relinked", set()))) or "nothing to link")
         return True

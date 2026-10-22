@@ -28,6 +28,7 @@ Output layout (keyed on the unique MODULE NAME):
 
 from __future__ import annotations
 
+import gc
 import re
 from pathlib import Path
 
@@ -37,7 +38,6 @@ from .comprehension import (  # offset-preserving helpers
     _mask, _match_brace, _demodularize, parse_imports, is_dialect_source,
 )
 
-_INDEX = cx.Index.create()
 
 _MEMBER_KINDS = {
     cx.CursorKind.CXX_METHOD,
@@ -714,9 +714,10 @@ def transpile(rel: str, repo: Path, xpp_root: Path, module_hpp: dict[str, Path],
     # Hand libclang the real UTF-8 bytes (latin-1 re-encode reconstructs them).
     # A fresh Index per call keeps transpilation thread-safe (a single shared
     # libclang Index is not safe for concurrent parses).
-    tu = cx.Index.create().parse(str(rel), args=parse_args,
-                                 unsaved_files=[(str(rel), buf.encode("latin-1"))],
-                                 options=cx.TranslationUnit.PARSE_INCOMPLETE)
+    index = cx.Index.create()
+    tu = index.parse(str(rel), args=parse_args,
+                     unsaved_files=[(str(rel), buf.encode("latin-1"))],
+                     options=cx.TranslationUnit.PARSE_INCOMPLETE)
 
     edits: list[tuple[int, int, str]] = []
 
@@ -811,4 +812,11 @@ def transpile(rel: str, repo: Path, xpp_root: Path, module_hpp: dict[str, Path],
     cpp_text = _inject_unleak(cpp_text)
     cpp.write_bytes(cpp_text.encode("latin-1"))
 
-    return hpp, cpp, sorted(set(res_paths)), _collect_symbols(tu, rel)
+    symbols = _collect_symbols(tu, rel)
+    # Dispose wrappers while cindex's module globals are still live. Worker
+    # processes otherwise release libclang objects during Python shutdown,
+    # after cindex has cleared its `conf` module global.
+    del tu
+    del index
+    gc.collect()
+    return hpp, cpp, sorted(set(res_paths)), symbols

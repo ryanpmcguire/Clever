@@ -29,12 +29,13 @@ from .source_kinds import is_module_source, module_extensions
 
 class Builder:
     def __init__(self, manifest: dict, repo: Path, store, rebuild_set: set[str],
-                 digests: dict | None = None, verbose=False):
+                 digests: dict | None = None, verbose=False, reporter=None):
         self.manifest = manifest
         self.repo = repo
         self.store = store
         self.rebuild_set = rebuild_set
         self.verbose = verbose
+        self.reporter = reporter
         # `digests` are this run's freshly computed digests (module/imports up to
         # date). We must NOT read them from the store, whose copy reflects the
         # last successful build and can be stale for files edited since.
@@ -213,14 +214,22 @@ class Builder:
         cmd += ["-o", str(obj), "-c", str(self.repo / rel)]
 
         language = self._source_language(rel).upper()
-        print(f"  {language:<4} {label or (t['name'] + '/' + Path(rel).name)}")
+        subject = label or (t['name'] + '/' + Path(rel).name)
+        if self.reporter is None:
+            print(f"  {language:<4} {subject}")
         if self.verbose:
             print("       " + " ".join(cmd))
         p = subprocess.run(cmd, capture_output=True, text=True, cwd=str(self.repo))
         if p.returncode != 0:
-            return False, (p.stdout + "\n" + p.stderr).strip()
+            output = (p.stdout + "\n" + p.stderr).strip()
+            if self.reporter is not None:
+                self.reporter.failure("compile", rel, output)
+            return False, output
         if p.stderr.strip():
-            print(p.stderr)
+            if self.reporter is None:
+                print(p.stderr)
+            else:
+                self.reporter.record("compile", rel, p.stderr, success=True)
         self.compiled.add(rel)
         return True, ""
 
@@ -267,7 +276,8 @@ class Builder:
                 if ok:
                     rebuilt.append(dep)
                 else:
-                    print(f"  repair of {dep} failed:\n{out}")
+                    if self.reporter is None:
+                        print(f"  repair of {dep} failed:\n{out}")
         return rebuilt
 
     def _attempt(self, rel: str) -> bool:
@@ -295,7 +305,8 @@ class Builder:
 
         # A clean closure that still fails is a genuine compile error, not
         # staleness -- report it; do NOT nuke the whole project for a real bug.
-        print(f"FAILED: {rel}\n{out}")
+        if self.reporter is None:
+            print(f"FAILED: {rel}\n{out}")
         self.failed = True
         return False
 
@@ -305,12 +316,16 @@ class Builder:
         out = self._target_output(t)
         out.parent.mkdir(parents=True, exist_ok=True)
         objs = [str(self._obj(r)) for r in t["sources"] if (r in self.rels and self._obj(r).exists())]
-        print(f"  AR   {t['output']}")
+        if self.reporter is None:
+            print(f"  AR   {t['output']}")
         if out.exists():
             out.unlink()
         p = subprocess.run([self.ar, "qc", str(out), *objs], capture_output=True, text=True)
         if p.returncode != 0:
-            print(f"FAILED ar {t['name']}\n{p.stderr}")
+            if self.reporter is None:
+                print(f"FAILED ar {t['name']}\n{p.stderr}")
+            else:
+                self.reporter.failure("archive", t["name"], p.stderr)
             return False
         subprocess.run([self.ranlib, str(out)], capture_output=True, text=True)
         return True
@@ -349,15 +364,24 @@ class Builder:
             cmd += ["-Xlinker", f"/pdb:{self.out / t['pdb'].replace(chr(92), '/')}"]
         cmd += self.link_postlude
 
-        print(f"  LINK {t['output']}")
+        if self.reporter is None:
+            print(f"  LINK {t['output']}")
         if self.verbose:
             print("       " + " ".join(cmd))
         p = subprocess.run(cmd, capture_output=True, text=True, cwd=str(self.repo))
         if p.stdout.strip():
-            print(p.stdout)
+            if self.reporter is None:
+                print(p.stdout)
+            else:
+                self.reporter.record("link", t["name"], p.stdout, success=True)
         if p.returncode != 0:
-            print(f"FAILED link {t['name']}\n{p.stderr}")
+            if self.reporter is None:
+                print(f"FAILED link {t['name']}\n{p.stderr}")
+            else:
+                self.reporter.failure("link", t["name"], p.stderr)
             return False
+        if p.stderr.strip() and self.reporter is not None:
+            self.reporter.record("link", t["name"], p.stderr, success=True)
         self._post_build(t, out)
         return True
 
@@ -404,7 +428,10 @@ class Builder:
     def build(self) -> bool:
         order = self._topo()
         todo = [r for r in order if self._needs(r)]
-        print(f"Compiling {len(todo)} of {len(order)} translation units...")
+        if self.reporter is None:
+            print(f"Compiling {len(todo)} of {len(order)} translation units...")
+        else:
+            self.reporter.phase("Compiling", f"{len(todo)} dirty, {len(order) - len(todo)} cached")
         for rel in todo:
             if self.failed:
                 return False

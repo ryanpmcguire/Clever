@@ -22,6 +22,8 @@ changed symbol).
 
 from __future__ import annotations
 
+import atexit
+import gc
 import hashlib
 import re
 from dataclasses import dataclass, field
@@ -32,7 +34,27 @@ import clang.cindex as cx
 
 cx.Config.set_library_file(str(Path(clang.native.__file__).with_name("libclang.dll")))
 
-_INDEX = cx.Index.create()
+_INDEX = None
+
+
+def _index():
+    """Create libclang lazily so transpile-only worker processes need none."""
+    global _INDEX
+    if _INDEX is None:
+        _INDEX = cx.Index.create()
+    return _INDEX
+
+
+def _release_clang_objects() -> None:
+    # libclang wrappers use cindex.conf in their destructors. Release the
+    # process-wide index and cyclic TU/cursor references before Python clears
+    # module globals (particularly in spawned Python 3.14 build workers).
+    global _INDEX
+    _INDEX = None
+    gc.collect()
+
+
+atexit.register(_release_clang_objects)
 
 _DECL_KINDS = {
     cx.CursorKind.FUNCTION_DECL,
@@ -475,7 +497,7 @@ def comprehend(source: Path, flags: list[str], std: str, extra_args: list[str]) 
     hashbuf = _blank_comments(buf)
 
     args = list(flags) + ["-x", "c++", f"-std={std}", *extra_args]
-    tu = _INDEX.parse(
+    tu = _index().parse(
         str(source), args=args,
         unsaved_files=[(str(source), buf)],
         options=cx.TranslationUnit.PARSE_INCOMPLETE,

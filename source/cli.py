@@ -127,29 +127,32 @@ def cmd_check(args) -> int:
 def cmd_build(args) -> int:
     from . import ladder
     from .builder import Builder
+    from .reporter import BuildReporter
 
     manifest, repo = _load_manifest(args)
     store = _store_for(args, manifest, repo)
+    reporter = BuildReporter(store.root, "build")
+    reporter.heading("Clever build")
+    reporter.complete("Project", manifest.get("project", repo.name))
 
     if not args.no_embed:
         _embed_resources(repo, args.verbose)
 
-    print("Analysing dirtiness...")
+    reporter.phase("Analysing dirtiness")
     # Read-only analysis -- the baseline is advanced ONLY after a successful
     # build, and only for files actually compiled (see commit_baseline).
     report = ladder.run(manifest, repo, store, update=False)
     rebuild_set = set(report.rebuild.keys())
     if args.force:
         rebuild_set = set(report.digests.keys())
-        print("(--force: recompiling everything)")
+        reporter.complete("Dirtiness", "forced full rebuild")
     elif report.baseline:
-        print("(first run -- no prior baseline, so a full build will follow)")
+        reporter.complete("Dirtiness", "first build; all sources considered")
     else:
-        print(f"Ladder says {len(rebuild_set)} file(s) need rebuilding"
-              f"{' (plus any missing objects)' if rebuild_set else ''}.")
+        reporter.complete("Dirtiness", f"{len(rebuild_set)} source change(s) require rebuilding")
 
     builder = Builder(manifest, repo, store, rebuild_set,
-                      digests=report.digests, verbose=args.verbose)
+                      digests=report.digests, verbose=args.verbose, reporter=reporter)
 
     if args.check:
         plan = builder.plan()
@@ -174,11 +177,12 @@ def cmd_build(args) -> int:
         if _prompt_force():
             print("Forcing full rebuild for a consistent BMI set...")
             builder = Builder(manifest, repo, store, set(report.digests.keys()),
-                              digests=report.digests, verbose=args.verbose)
+                              digests=report.digests, verbose=args.verbose, reporter=reporter)
             ok = builder.build()
 
     if not ok:
-        print("Build failed.")
+        reporter.finish(False, compiled=len(builder.compiled),
+                        linked=builder.__dict__.get("_relinked", set()))
         return 1
 
     # Now that the compile succeeded, advance the baseline for exactly the files
@@ -186,8 +190,8 @@ def cmd_build(args) -> int:
     # interrupted/failed build never marks unbuilt files as up to date.
     ladder.commit_baseline(store, report, builder.compiled)
 
-    print(f"Build OK. {len(builder.compiled)} compiled, "
-          f"linked: {', '.join(sorted(builder.__dict__.get('_relinked', set()))) or 'nothing'}.")
+    reporter.finish(True, compiled=len(builder.compiled),
+                    linked=builder.__dict__.get("_relinked", set()))
 
     if args.run:
         return builder.run(args.target)
@@ -196,10 +200,14 @@ def cmd_build(args) -> int:
 
 def cmd_transpile(args) -> int:
     from . import ladder, digest as dg
+    from .reporter import BuildReporter
     from .xbuilder import XBuilder
 
     manifest, repo = _load_manifest(args)
     store = _store_for(args, manifest, repo)
+    reporter = BuildReporter(store.root, "transpile", args.jobs)
+    reporter.heading("Clever transpile")
+    reporter.complete("Project", manifest.get("project", repo.name))
 
     if not args.no_embed:
         _embed_resources(repo, args.verbose)
@@ -212,12 +220,21 @@ def cmd_transpile(args) -> int:
         prov, reqs = dg.light_scan((repo / r).read_text(encoding="utf-8", errors="replace"))
         digests[r] = {"provides": prov, "requires": reqs}
 
-    xb = XBuilder(manifest, repo, store, digests, verbose=args.verbose, jobs=args.jobs)
-    if not xb.build():
-        print("Transpiled build failed.")
+    xb = XBuilder(manifest, repo, store, digests, verbose=args.verbose, jobs=args.jobs,
+                  reporter=reporter)
+    try:
+        ok = xb.build()
+    except Exception as error:
+        reporter.failure("transpile", "Clever pipeline", str(error))
+        reporter.finish(False, compiled=len(xb.compiled),
+                        linked=xb.__dict__.get("_relinked", set()))
         return 1
-    print(f"Transpiled build OK. {len(xb.compiled)} compiled, "
-          f"linked: {', '.join(sorted(xb.__dict__.get('_relinked', set())))}.")
+    if not ok:
+        reporter.finish(False, compiled=len(xb.compiled),
+                        linked=xb.__dict__.get("_relinked", set()))
+        return 1
+    reporter.finish(True, compiled=len(xb.compiled),
+                    linked=xb.__dict__.get("_relinked", set()))
     if args.run:
         return xb.run(args.target)
     return 0
@@ -272,6 +289,14 @@ def cmd_show(args) -> int:
     return 0
 
 
+def cmd_inspect(args) -> int:
+    from .reporter import inspect_report
+
+    manifest, repo = _load_manifest(args)
+    store = _store_for(args, manifest, repo)
+    return inspect_report(store.root, file_filter=args.file, show_all=args.all)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="clever",
@@ -318,13 +343,20 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("-v", "--verbose", action="store_true")
     x.set_defaults(func=cmd_transpile)
 
+    inspect = sub.add_parser("inspect", help="show diagnostics from the most recent build")
+    inspect.add_argument("manifest_file", nargs="?", help=mf_help)
+    inspect.add_argument("--config", help="named build config whose report to inspect")
+    inspect.add_argument("--file", help="only diagnostics associated with this file path fragment")
+    inspect.add_argument("--all", action="store_true", help="show every parsed diagnostic")
+    inspect.set_defaults(func=cmd_inspect)
+
     s = sub.add_parser("show", help="print one file's comprehension (debug)")
     s.add_argument("file")
     s.set_defaults(func=cmd_show)
     return p
 
 
-_SUBCOMMANDS = {"init", "check", "build", "transpile", "show"}
+_SUBCOMMANDS = {"init", "check", "build", "transpile", "inspect", "show"}
 # The stored default flags only apply to the build-ish commands.
 _DEFAULT_FLAG_CMDS = {"transpile", "build"}
 
@@ -395,6 +427,8 @@ def main(argv=None) -> int:
     except (AttributeError, ValueError):
         pass
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--inspect"]:
+        argv[0] = "inspect"
     argv = _expand_shorthand(argv)
     parser = build_parser()
     args = parser.parse_args(argv)

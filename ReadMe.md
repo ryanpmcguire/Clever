@@ -163,6 +163,18 @@ python clever/clever.py transpile ./CAM/clever.json -j8
 - The first argument is the manifest; `.clever/` is created beside it, so a manifest can
   live in any subdirectory and projects stay independent.
 
+Each build writes its compact diagnostic report to `.clever[/<config>]/last-build.json`.
+The normal terminal view reports phase counts, failures, and warning totals without
+replaying every compiler line. Inspect details only when they are needed:
+
+```sh
+python clever/clever.py --inspect ./CAM/clever.json
+python clever/clever.py inspect ./CAM/clever.json --file src/Render.ixx --all
+```
+
+`--inspect` groups diagnostics by compile or link action. `--file` narrows the report to
+a path fragment, and `--all` removes the per-action diagnostic limit.
+
 ### 3. Inspect without building
 
 ```sh
