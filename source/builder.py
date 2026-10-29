@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from time import perf_counter
 from collections import deque
 from pathlib import Path
 
@@ -197,6 +198,7 @@ class Builder:
         return rel in self.rebuild_set or not self._obj(rel).exists()
 
     def _compile(self, rel: str, label: str | None = None) -> tuple[bool, str]:
+        started = perf_counter()
         t = self.target_of[rel]
         obj = self._obj(rel)
         obj.parent.mkdir(parents=True, exist_ok=True)
@@ -220,6 +222,8 @@ class Builder:
         if self.verbose:
             print("       " + " ".join(cmd))
         p = subprocess.run(cmd, capture_output=True, text=True, cwd=str(self.repo))
+        if self.reporter is not None:
+            self.reporter.work_done("build", rel, perf_counter() - started)
         if p.returncode != 0:
             output = (p.stdout + "\n" + p.stderr).strip()
             if self.reporter is not None:
@@ -313,6 +317,7 @@ class Builder:
     # -- link --------------------------------------------------------------
 
     def _link_static(self, t: dict) -> bool:
+        started = perf_counter()
         out = self._target_output(t)
         out.parent.mkdir(parents=True, exist_ok=True)
         objs = [str(self._obj(r)) for r in t["sources"] if (r in self.rels and self._obj(r).exists())]
@@ -328,6 +333,8 @@ class Builder:
                 self.reporter.failure("archive", t["name"], p.stderr)
             return False
         subprocess.run([self.ranlib, str(out)], capture_output=True, text=True)
+        if self.reporter is not None:
+            self.reporter.work_done("link", t["name"], perf_counter() - started)
         return True
 
     def _remap_lib(self, lib: str) -> str:
@@ -336,6 +343,7 @@ class Builder:
         return lib.replace("\\", "/")
 
     def _link_exe(self, t: dict) -> bool:
+        started = perf_counter()
         out = self._target_output(t)
         out.parent.mkdir(parents=True, exist_ok=True)
         objs = [str(self._obj(r)) for r in t["sources"] if (r in self.rels and self._obj(r).exists())]
@@ -369,6 +377,7 @@ class Builder:
         if self.verbose:
             print("       " + " ".join(cmd))
         p = subprocess.run(cmd, capture_output=True, text=True, cwd=str(self.repo))
+        elapsed = perf_counter() - started
         if p.stdout.strip():
             if self.reporter is None:
                 print(p.stdout)
@@ -383,6 +392,8 @@ class Builder:
         if p.stderr.strip() and self.reporter is not None:
             self.reporter.record("link", t["name"], p.stderr, success=True)
         self._post_build(t, out)
+        if self.reporter is not None:
+            self.reporter.work_done("link", t["name"], elapsed)
         return True
 
     def _post_build(self, t: dict, out: Path) -> None:
@@ -432,6 +443,7 @@ class Builder:
             print(f"Compiling {len(todo)} of {len(order)} translation units...")
         else:
             self.reporter.phase("Compiling", f"{len(todo)} dirty, {len(order) - len(todo)} cached")
+            self.reporter.start_work("build", todo)
         for rel in todo:
             if self.failed:
                 return False
@@ -439,6 +451,14 @@ class Builder:
                 return False
 
         # Link any target that had an object (re)compiled, or whose output is missing.
+        if self.reporter is not None:
+            candidates = set()
+            for t in self.manifest["targets"]:
+                if (any(r in self.compiled for r in t["sources"])
+                        or any(d in candidates for d in t.get("depends", []))
+                        or not self._target_output(t).exists()):
+                    candidates.add(t["name"])
+            self.reporter.start_work("link", sorted(candidates))
         for t in self.manifest["targets"]:
             out = self._target_output(t)
             touched = any(r in self.compiled for r in t["sources"])

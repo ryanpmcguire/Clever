@@ -64,12 +64,18 @@ def cmd_init(args) -> int:
 def cmd_check(args) -> int:
     from . import ladder  # imports libclang; defer so `init` works without it
     from .store import Store
+    from .timing import TimingHistory
+    from time import perf_counter
 
     manifest, repo = _load_manifest(args)
     store = Store(repo / args.build_dir)
 
     # `check` is a read-only query: it never advances the baseline.
-    report = ladder.run(manifest, repo, store, update=False)
+    timings = TimingHistory(store.root)
+    started = perf_counter()
+    report = ladder.run(manifest, repo, store, update=False, timing_history=timings)
+    timings.record("check", "<project>", perf_counter() - started)
+    timings.save()
 
     if args.json:
         print(json.dumps({
@@ -141,7 +147,7 @@ def cmd_build(args) -> int:
     reporter.phase("Analysing dirtiness")
     # Read-only analysis -- the baseline is advanced ONLY after a successful
     # build, and only for files actually compiled (see commit_baseline).
-    report = ladder.run(manifest, repo, store, update=False)
+    report = ladder.run(manifest, repo, store, update=False, reporter=reporter)
     rebuild_set = set(report.rebuild.keys())
     if args.force:
         rebuild_set = set(report.digests.keys())
@@ -207,6 +213,7 @@ def cmd_transpile(args) -> int:
     store = _store_for(args, manifest, repo)
     reporter = BuildReporter(store.root, "transpile", args.jobs)
     reporter.heading("Clever transpile")
+    reporter.plan(["Transpiling", "Compiling", "Linking"])
     reporter.complete("Project", manifest.get("project", repo.name))
 
     if not args.no_embed:

@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import perf_counter
 
 from . import comprehension as comp_mod
 from . import digest as digest_mod
@@ -112,7 +113,8 @@ def _diff_interface(old_ast: dict, new_ast: dict) -> list[tuple[str, str]]:
     return out
 
 
-def run(manifest: dict, repo: Path, store, update: bool = True) -> Report:
+def run(manifest: dict, repo: Path, store, update: bool = True, reporter=None,
+        timing_history=None) -> Report:
     tindex = _target_index(manifest)
     std = manifest["compiler"]["std"]
     extra = manifest.get("comprehend", {}).get("extra_args", [])
@@ -125,7 +127,11 @@ def run(manifest: dict, repo: Path, store, update: bool = True) -> Report:
     digests: dict[str, dict] = {}
     asts: dict[str, dict] = {}
 
+    if reporter is not None:
+        reporter.start_work("check", rels)
+
     for rel in rels:
+        started = perf_counter()
         path = repo / rel
         target = tindex[rel]
         flags = _parse_flags(manifest, repo, target)
@@ -179,6 +185,10 @@ def run(manifest: dict, repo: Path, store, update: bool = True) -> Report:
             store.write(rel, "digest", new_dig)
             if ast is not None:
                 store.write(rel, "ast", ast)
+        if reporter is not None:
+            reporter.work_done("check", rel, perf_counter() - started)
+        elif timing_history is not None:
+            timing_history.record("check", rel, perf_counter() - started)
 
     # --- module graph (from digests) -------------------------------------
     provided_by: dict[str, str] = {}

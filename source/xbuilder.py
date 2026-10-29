@@ -20,6 +20,7 @@ from pathlib import Path
 import concurrent.futures
 import os
 import threading
+from time import perf_counter
 
 from . import transpile as tx
 from .builder import Builder
@@ -36,11 +37,12 @@ def _transpile_worker(task):
     repo = Path(repo); xpp = Path(xpp)
     mhpp = {k: Path(v) for k, v in mhpp.items()}
     pr = Path(project_root) if project_root else None
+    started = perf_counter()
     if is_module_source(rel, tuple(module_exts)):
         _, cpp, res, syms = _tx.transpile(rel, repo, xpp, mhpp, parse_args)
     else:
         cpp, res, syms = _tx.transpile_impl(rel, repo, xpp, mhpp, pr)
-    return rel, (str(cpp) if cpp else None), res, syms
+    return rel, (str(cpp) if cpp else None), res, syms, perf_counter() - started
 
 
 class XBuilder(Builder):
@@ -233,9 +235,10 @@ class XBuilder(Builder):
             print(f"[1/3] Transpiling: {len(tasks)} changed, {reused} reused (-j{self.jobs})...")
         else:
             self.reporter.phase("Transpiling", f"{len(tasks)} changed, {reused} reused, {self.jobs} jobs")
+            self.reporter.start_work("transpile", [task[0] for task in tasks])
 
         def consume(quads):
-            for i, (rel, cpp, res, syms) in enumerate(quads, 1):
+            for i, (rel, cpp, res, syms, elapsed) in enumerate(quads, 1):
                 if self.reporter is None:
                     print(f"  [{i:>3}/{len(tasks)}] XPP {rel}")
                 # The files were just rewritten -> drop any cached hashes.
@@ -250,6 +253,8 @@ class XBuilder(Builder):
                     "cpp_sha": self._sha(self.cpp_of[rel]),
                     "res_deps": {p: self._sha(p) for p in (res or [])},
                 }
+                if self.reporter is not None:
+                    self.reporter.work_done("transpile", rel, elapsed)
 
         # Transpiling is GIL-bound (Python AST walk) -> PROCESSES for parallelism.
         if not tasks:
@@ -370,6 +375,7 @@ class XBuilder(Builder):
     # it. In module-world each module's global fragment arranged this ordering;
     # flattening loses it, so we restore a small curated prelude here.
     def _compile_classic(self, rel: str, flags_sig: str, total: int = 0) -> bool:
+        started = perf_counter()
         t = self.target_of[rel]
         cpp = self.cpp_of.get(rel)
         if cpp is None:
@@ -391,6 +397,8 @@ class XBuilder(Builder):
         if self.verbose:
             print("       " + " ".join(cmd))
         p = subprocess.run(cmd, capture_output=True, text=True, cwd=str(self.repo))
+        if self.reporter is not None:
+            self.reporter.work_done("build", rel, perf_counter() - started)
         if p.returncode != 0:
             with self._lock:
                 output = (p.stdout + "\n" + p.stderr).strip()
@@ -433,11 +441,15 @@ class XBuilder(Builder):
             print(f"[2/3] Compiling: {len(todo)} dirty, {len(self.rels) - len(todo)} cached (-j{self.jobs})...")
         else:
             self.reporter.phase("Compiling", f"{len(todo)} dirty, {len(self.rels) - len(todo)} cached, {self.jobs} jobs")
+            self.reporter.start_work("build", todo)
         results = self._run_pool(
             todo, lambda r: self._compile_classic(r, fsig(r), len(todo)))
         if not all(results):
             self._save_cache()
             return False
+        if self.reporter is not None:
+            self.reporter.complete(
+                "Compiling", f"{len(todo)} compiled, {len(self.rels) - len(todo)} cached")
 
         # Link a target if any of its objects was (re)built, its output is
         # missing, a static dependency relinked, or a previously compiled
@@ -451,6 +463,20 @@ class XBuilder(Builder):
         recompiled = set(self.compiled)
         relinked = set()
         targets_by_name = {target["name"]: target for target in self.manifest["targets"]}
+        planned = set()
+        for t in sorted(self.manifest["targets"], key=lambda x: 0 if x["kind"] == "static" else 1):
+            out = self._target_output(t)
+            output_mtime = self._mtime(out)
+            if (any(r in recompiled for r in t["sources"])
+                    or any(d in planned for d in t.get("depends", []))
+                    or any(self._mtime(self._obj(r)) > output_mtime for r in t["sources"])
+                    or any(dependency in targets_by_name and
+                           self._mtime(self._target_output(targets_by_name[dependency])) > output_mtime
+                           for dependency in t.get("depends", []))
+                    or not out.exists()):
+                planned.add(t["name"])
+        if self.reporter is not None:
+            self.reporter.start_work("link", sorted(planned))
         for t in sorted(self.manifest["targets"], key=lambda x: 0 if x["kind"] == "static" else 1):
             out = self._target_output(t)
             touched = any(r in recompiled for r in t["sources"])
