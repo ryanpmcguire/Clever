@@ -1,0 +1,17 @@
+== clang
+clang version 20.1.8
+== plain.cpp
+OK
+== mangled.cpp
+OK
+== qualify_text diff
+- Axis axis = Axis::X;                   // C++ lookup: GratingProbe::Axis
++ C3DL::Machine::Axis axis = C3DL::Machine::Axis::X;                   // C++ lookup: GratingProbe::Axis
+== plain.qualified.cpp
+plain.qualified.cpp:12:57: error: no member named 'X' in 'C3DL::Machine::Axis'
+   12 |         C3DL::Machine::Axis axis = C3DL::Machine::Axis::X;                   // C++ lookup: GratingProbe::Axis
+      |                                    ~~~~~~~~~~~~~~~~~~~~~^
+plain.qualified.cpp:19:23: error: invalid operands to binary expression ('const C3DL::Machine::Axis' and 'C3DL::Signal::Image::Axis')
+   19 |         return p.axis == App::Calibration::GratingProbe::Axis::Y ? 1 : 0;
+      |                ~~~~~~ ^  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+2 errors generated.
