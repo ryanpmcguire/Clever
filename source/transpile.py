@@ -131,7 +131,7 @@ def transpile_impl(rel: str, repo: Path, xpp_root: Path,
             f'#line 1 "{str(src).replace(chr(92), "/")}"\n{body}\n')
     text = _inject_unleak(text)
     out.write_bytes(text.encode("latin-1"))
-    return out, sorted(set(res_paths)), []
+    return out, sorted(set(res_paths)), {}
 
 
 def build_module_hpp_map(digests: dict[str, dict], xpp_root: Path) -> dict[str, Path]:
@@ -160,22 +160,38 @@ def _ns_qual(c) -> str:
     return "::".join(reversed(parts))
 
 
-def _collect_symbols(tu, rel: str) -> list[list[str]]:
-    """Top-level [namespace, name] pairs this file exports -- used to build the
-    cross-file collision map (names defined in >1 namespace)."""
-    out, seen = [], set()
+# Every kind of class scope a member can be declared in (for member-name
+# collection). Distinct from _RECORD_KINDS, the plain classes whose members
+# may be relocated out of line: a template's members never are.
+_CLASS_SCOPE_KINDS = {
+    cx.CursorKind.STRUCT_DECL, cx.CursorKind.CLASS_DECL, cx.CursorKind.UNION_DECL,
+    cx.CursorKind.CLASS_TEMPLATE, cx.CursorKind.CLASS_TEMPLATE_PARTIAL_SPECIALIZATION,
+}
+
+
+def _collect_symbols(tu, rel: str) -> dict[str, list]:
+    """What this file declares, for collision qualification:
+    - "symbols": namespace-scope [namespace, name] pairs it exports -- the
+      cross-file collision map (names defined in >1 namespace);
+    - "members": names it declares as class members. Inside a member function
+      C++ lookup finds these before any namespace, so they are never qualified."""
+    out, seen, members = [], set(), set()
     main = str(rel)
     for c in tu.cursor.walk_preorder():
         f = c.location.file
-        if f is None or str(f) != main or c.kind not in _SYMBOL_KINDS or not c.spelling:
+        if f is None or str(f) != main or not c.spelling:
             continue
         sp = c.semantic_parent
-        if sp is not None and sp.kind == cx.CursorKind.NAMESPACE:
+        if sp is None:
+            continue
+        if sp.kind in _CLASS_SCOPE_KINDS:
+            members.add(c.spelling)
+        elif sp.kind == cx.CursorKind.NAMESPACE and c.kind in _SYMBOL_KINDS:
             key = (_ns_qual(sp), c.spelling)
             if key not in seen:
                 seen.add(key)
                 out.append([key[0], key[1]])
-    return out
+    return {"symbols": out, "members": sorted(members)}
 
 
 def qualify_text(text: str, name_to_target: dict[str, str]) -> str:
@@ -708,7 +724,7 @@ def transpile(rel: str, repo: Path, xpp_root: Path, module_hpp: dict[str, Path],
     dialect = is_dialect_source(rel)
     buf, module, imports = _demodularize(raw, masked, dialect=dialect)  # offset-preserving
     if module is None:
-        return None, None, [], []
+        return None, None, [], {}
     res_paths: list[str] = []
 
     # Hand libclang the real UTF-8 bytes (latin-1 re-encode reconstructs them).

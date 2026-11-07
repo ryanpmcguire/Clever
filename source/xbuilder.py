@@ -27,6 +27,17 @@ from .builder import Builder
 from .source_kinds import is_module_source, module_extensions
 
 
+def clever_sha() -> str:
+    """Hash of Clever's own source (every source/*.py): the transpiler version
+    a transpile cache is keyed on."""
+    import hashlib
+    h = hashlib.sha256()
+    for p in sorted(Path(__file__).resolve().parent.glob("*.py")):
+        h.update(p.name.encode())
+        h.update(p.read_bytes())
+    return h.hexdigest()[:16]
+
+
 def _transpile_worker(task):
     """Top-level (picklable) worker for process-based transpile parallelism.
     Transpiling is GIL-bound (libclang AST walk + tokenize in Python), so
@@ -74,18 +85,26 @@ class XBuilder(Builder):
         self._sha_cache: dict[str, str] = {}
 
     def _load_cache(self) -> dict:
+        """The previous run's state. Transpiled files are reused only if the
+        same Clever produced them: a Clever change re-transpiles everything
+        (objects stay keyed on their .cpp content, so unchanged output still
+        reuses its object)."""
         import json
+        cache = {"files": {}, "objs": {}}
         if self._cache_path.exists():
             try:
-                return json.loads(self._cache_path.read_text(encoding="utf-8"))
+                cache = json.loads(self._cache_path.read_text(encoding="utf-8"))
             except Exception:
                 pass
-        return {"files": {}, "objs": {}}
+        if cache.get("clever") != clever_sha():
+            cache["files"] = {}
+        return cache
 
     def _save_cache(self) -> None:
         import json
         self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-        self._cache_path.write_text(json.dumps(self.cur), encoding="utf-8")
+        self._cache_path.write_text(json.dumps({"clever": clever_sha(), **self.cur}),
+                                    encoding="utf-8")
 
     def _sha(self, path) -> str:
         import hashlib
@@ -248,7 +267,9 @@ class XBuilder(Builder):
                     self._sha_cache.pop(str(hpp), None)
                 src_sha, pa_sig = meta[rel]
                 self.cur["files"][rel] = {
-                    "src_sha": src_sha, "pa": pa_sig, "symbols": syms or [],
+                    "src_sha": src_sha, "pa": pa_sig,
+                    "symbols": (syms or {}).get("symbols", []),
+                    "members": (syms or {}).get("members", []),
                     "hpp_sha": self._sha(hpp) if hpp else "",
                     "cpp_sha": self._sha(self.cpp_of[rel]),
                     "res_deps": {p: self._sha(p) for p in (res or [])},
@@ -290,9 +311,12 @@ class XBuilder(Builder):
             return
         n_qual = 0
         for rel in retranspiled:
-            # NEVER qualify a name this file itself defines (it's unambiguous
-            # there, and qualifying would break ctor/dtor/out-of-line syntax).
+            # NEVER qualify a name this file itself declares -- at namespace
+            # scope (unambiguous there; qualifying would break ctor/dtor/
+            # out-of-line syntax) or as a class member (C++ lookup inside the
+            # class finds the member before any namespace).
             own = {name for _, name in mod_syms.get(self.provides.get(rel), [])}
+            own |= set(self.cur["files"][rel].get("members", []))
             # Qualify imported collision names: target = the namespace of the
             # single import that provides it (skip if two imports conflict).
             n2t: dict[str, str] = {}
