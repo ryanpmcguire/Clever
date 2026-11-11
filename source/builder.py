@@ -190,6 +190,11 @@ class Builder:
             language = self._source_language(rel)
             field = {"c": "c_compile_flags", "c++": "cxx_compile_flags", "asm": "asm_compile_flags"}[language]
             fl += t.get(field, [])
+            # Per-file optimisation (manifest `file_flags`); last -O wins, and
+            # it is part of the flags signature, so a change rebuilds the file.
+            for rule in t.get("file_flags", []):
+                if rel in rule["sources"]:
+                    fl += rule["compile_flags"]
         if rel is None or self._source_language(rel) == "c++":
             fl.append("-std=" + self.std)
         return fl

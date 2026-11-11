@@ -207,7 +207,21 @@ def load(path: Path) -> dict:
     for t in manifest.get("targets", []):
         if "sources" in t:
             t["sources"] = _expand_sources(t["sources"], t.get("exclude", []), root)
+        for rule in t.get("file_flags", []):
+            _check_file_flags(rule.get("compile_flags", []))
+            rule["sources"] = _expand_sources(rule.get("sources", []), [], root)
     return manifest
+
+
+def _check_file_flags(flags: list[str]) -> None:
+    """Per-file flags may change only the optimisation level (`-O<n>`). Every
+    translation unit of a target links into one image, so anything that could
+    change the ABI (defines such as _ITERATOR_DEBUG_LEVEL, the runtime library,
+    the target triple) must stay target-wide; a mismatch there is silent."""
+    for f in flags:
+        if not f.startswith("-O"):
+            raise RuntimeError(
+                f"file_flags may only set the optimisation level (-O...); got '{f}'")
 
 
 _TARGET_LIST_FIELDS = {
