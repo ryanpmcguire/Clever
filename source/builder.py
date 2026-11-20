@@ -352,6 +352,7 @@ class Builder:
         out = self._target_output(t)
         out.parent.mkdir(parents=True, exist_ok=True)
         objs = [str(self._obj(r)) for r in t["sources"] if (r in self.rels and self._obj(r).exists())]
+        objs += t.get("_generated_objects", [])   # e.g. the embedded-resource unit
 
         rsp_lines = list(objs)
         for dep in t.get("depends", []):

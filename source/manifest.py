@@ -300,6 +300,12 @@ def apply_config(manifest: dict, name: str) -> None:
             if not isinstance(logical, str) or not isinstance(concrete, str):
                 raise RuntimeError("module aliases must map strings to strings")
         manifest.setdefault("module_aliases", {}).update(aliases)
+    if "resources" in cfg:
+        # How File("...") is lowered: "disk" (default; runtime read, hot
+        # reload) or "embed" (bytes compiled into each exe; see xbuilder).
+        if cfg["resources"] not in ("disk", "embed"):
+            raise RuntimeError("config 'resources' must be \"disk\" or \"embed\"")
+        manifest["resources"] = cfg["resources"]
     if "targets" in cfg:
         _apply_target_config(manifest, cfg["targets"])
     add_def = cfg.get("defines", [])

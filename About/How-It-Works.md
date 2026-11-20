@@ -147,10 +147,17 @@ life and re-read when the file's mtime changes; `Resource` is a non-owning `{dat
 
 Nothing is embedded, so editing a resource needs no rebuild (and hot-reloads on next use). The
 old atlas system (a generated `Files.ixx` module + `Create_Resource_Modules.py`) was **removed**.
-A release/embed mode (one generated `.cpp` defining each resource once, externs in a tiny `.hpp`)
-is prepped in `transpile.py` (`res_key`, `generate_resource_units`) but **not yet wired** into the
-build. Invariant: `Resource` is always a non-owning view — debug = the disk cache owns the bytes,
-release = a static literal will.
+
+**Embed mode** (a config with `"resources": "embed"`, e.g. `release`): a `File("literal")` whose
+path resolves at transpile time becomes `Resource{ clever_res::<key>, <key>_size }`, where
+`<key> = res_key(abs path)`. Each generated file that does this starts with a one-line `extern`
+declaration of its keys (no shared header, so no ripple). Per **exe**, `xbuilder._resource_units`
+writes one `xpp/_clever_res/<Target>.res.cpp` (`generate_resource_units`) defining every resource
+its sources and its `depends`' sources embed, each once, and links its object
+(`_generated_objects`). Text without CR/NUL is a raw string literal; anything else octal escapes.
+A non-literal argument or a missing file keeps the disk lowering. The result needs no source tree.
+Invariant: `Resource` is always a non-owning view: disk = the cache owns the bytes, embed = a
+static array does.
 
 ---
 

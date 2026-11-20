@@ -100,7 +100,8 @@ def _dialect_import_edits(masked: str, raw: str, src: Path,
 
 def transpile_impl(rel: str, repo: Path, xpp_root: Path,
                    module_hpp: dict[str, Path],
-                   project_root: Path | None = None) -> tuple[Path, list[str]]:
+                   project_root: Path | None = None,
+                   embed: bool = False) -> tuple[Path, list[str]]:
     """Lower a NON-module source (e.g. main.cpp): rewrite `import` -> `#include`
     and drop module-fragment lines. No header, no relocation -- it defines no
     interface and is included by nobody."""
@@ -126,8 +127,9 @@ def transpile_impl(rel: str, repo: Path, xpp_root: Path,
     out.parent.mkdir(parents=True, exist_ok=True)
     body = _apply_edits(raw, edits)
     if has_managed:
-        body, res_paths = _expand_file_macro(body, src.parent, project_root)
-    text = (f"// clever-transpiled implementation source from {rel}\n"
+        body, res_paths = _expand_file_macro(body, src.parent, project_root, embed)
+    text = (res_decls(res_paths) +
+            f"// clever-transpiled implementation source from {rel}\n"
             f'#line 1 "{str(src).replace(chr(92), "/")}"\n{body}\n')
     text = _inject_unleak(text)
     out.write_bytes(text.encode("latin-1"))
@@ -363,7 +365,9 @@ def _embed_literal(data: str) -> str:
     raw_bytes = data.encode("latin-1")
     try:
         raw_bytes.decode("utf-8")
-        is_text = True
+        # A raw literal must reproduce the bytes exactly: phase 1 folds CRLF
+        # to LF (and a NUL in source is dropped), so such files go octal.
+        is_text = b"\r" not in raw_bytes and b"\0" not in raw_bytes
     except UnicodeDecodeError:
         is_text = False
     if is_text:
@@ -378,12 +382,24 @@ def res_key(abs_path: str) -> str:
     """A stable, collision-free C identifier for a resource, derived purely from
     its resolved path. Pure so the per-file rewrite (parallel transpile) and the
     aggregated unit generation (xbuilder) independently agree on the symbol.
-    (For the not-yet-wired release/embed mode.)"""
+    (Embed mode: `"resources": "embed"` in a config.)"""
     import hashlib
     p = abs_path.replace("\\", "/")
     stem = re.sub(r"[^A-Za-z0-9]", "_", Path(p).name) or "res"
     key = f"{stem}_{hashlib.sha1(p.encode('utf-8')).hexdigest()[:8]}"
     return key if (key[0].isalpha() or key[0] == "_") else "r_" + key
+
+
+def res_decls(paths: list[str]) -> str:
+    """One line declaring the embedded resources a generated file references
+    (embed mode). Emitted per file, so no shared header exists whose change
+    would ripple through every consumer."""
+    if not paths:
+        return ""
+    keys = sorted({res_key(p) for p in paths})
+    body = " ".join(f"extern const unsigned char {k}[]; extern const unsigned long long {k}_size;"
+                    for k in keys)
+    return f"namespace clever_res {{ {body} }}\n"
 
 
 def generate_resource_units(resources: dict[str, str]) -> tuple[str, str]:
@@ -392,7 +408,7 @@ def generate_resource_units(resources: dict[str, str]) -> tuple[str, str]:
     linkage (`extern const ... = ...` so const doesn't make it internal); the
     .hpp only declares the externs -- no `Resource` reference, so it's order-
     independent and trivially cheap to include everywhere.
-    (For the not-yet-wired release/embed mode.)"""
+    (Embed mode: `"resources": "embed"` in a config.)"""
     hpp = ["#pragma once",
            "// clever-generated resource declarations (do not edit)",
            "namespace clever_res {"]
@@ -410,7 +426,8 @@ def generate_resource_units(resources: dict[str, str]) -> tuple[str, str]:
 
 
 def _expand_file_macro(text: str, src_dir: Path | None = None,
-                       project_root: Path | None = None) -> tuple[str, list[str]]:
+                       project_root: Path | None = None,
+                       embed: bool = False) -> tuple[str, list[str]]:
     """Lower the managed.hpp `File(path)` marker.
 
     DEBUG / DISK MODE (current): every `File(args)` becomes
@@ -419,10 +436,15 @@ def _expand_file_macro(text: str, src_dir: Path | None = None,
     `__FILE__` is the original .ixx path (clever's `#line`), so `./`-relative
     paths resolve next to their source. Returns the rewritten text and an empty
     embedded-resource list (disk mode bakes nothing -> no resource build deps).
-    (Release/embed mode will instead reference generated `clever_res` units; not
-    wired yet.)"""
+
+    EMBED MODE (`"resources": "embed"` in a config): a `File("literal")` whose
+    path resolves to an existing file becomes a non-owning `Resource` view of
+    `clever_res::<res_key>`, bytes defined once per exe in a generated unit
+    (xbuilder). Returns the embedded absolute paths. Anything else (a
+    non-literal argument, a missing file) keeps the disk lowering."""
     masked = _mask(text)
     edits = []
+    embedded: list[str] = []
     for m in re.finditer(r"\bFile\b", masked):
         j = m.end()
         while j < len(masked) and masked[j] in " \t\r\n":
@@ -443,8 +465,15 @@ def _expand_file_macro(text: str, src_dir: Path | None = None,
             continue
         args = text[j + 1:k]
         repl = f"::Rev::Core::Resource::FromFile(__FILE__, ({args}))"
+        lit = _STR_LIT_RE.match(args) if embed else None
+        found = _resolve_resource(lit.group(1), src_dir, project_root) if (lit and src_dir) else None
+        if found is not None:
+            key = res_key(str(found))
+            embedded.append(str(found).replace("\\", "/"))
+            repl = (f"::Rev::Core::Resource{{ ::clever_res::{key}, "
+                    f"static_cast<decltype(sizeof 0)>(::clever_res::{key}_size) }}")
         edits.append((m.start(), k + 1, repl))
-    return _apply_edits(text, edits), []
+    return _apply_edits(text, edits), embedded
 
 
 _UNLEAK = ["interface"]  # windows.h macro that always clobbers identifiers
@@ -711,7 +740,7 @@ def _project_root_from_args(parse_args: list[str]) -> Path | None:
 
 
 def transpile(rel: str, repo: Path, xpp_root: Path, module_hpp: dict[str, Path],
-              parse_args: list[str]) -> tuple[Path | None, Path | None, list[str]]:
+              parse_args: list[str], embed: bool = False) -> tuple[Path | None, Path | None, list[str]]:
     src = repo / rel
     project_root = _project_root_from_args(parse_args)
     # libclang reports offsets in UTF-8 *bytes*, but we index Python strings by
@@ -794,7 +823,7 @@ def transpile(rel: str, repo: Path, xpp_root: Path, module_hpp: dict[str, Path],
     # Build .hpp
     body = _apply_edits(raw, edits)
     if has_managed:
-        body, rp = _expand_file_macro(body, src.parent, project_root)  # inline-body File(...)
+        body, rp = _expand_file_macro(body, src.parent, project_root, embed)  # inline-body File(...)
         res_paths += rp
     stem = Path(rel).stem
     hpp = hpp_path(xpp_root, module, stem)
@@ -805,7 +834,7 @@ def transpile(rel: str, repo: Path, xpp_root: Path, module_hpp: dict[str, Path],
     # would strip the macro before a *later*-included Windows header (e.g.
     # shobjidl.h's `typedef interface IFoo`) needs it. The un-leak is applied
     # only in the .cpp (the final TU, after all system headers are included).
-    hpp_text = (f"#pragma once\n// clever-transpiled from {rel}\n"
+    hpp_text = (f"#pragma once\n{res_decls(res_paths)}// clever-transpiled from {rel}\n"
                 f'#line 1 "{str(src).replace(chr(92), "/")}"\n{body}\n')
     hpp.write_bytes(hpp_text.encode("latin-1"))
 
@@ -823,7 +852,8 @@ def transpile(rel: str, repo: Path, xpp_root: Path, module_hpp: dict[str, Path],
             out.append("}")
     cpp_text = "\n".join(out) + "\n"
     if has_managed:
-        cpp_text, rp = _expand_file_macro(cpp_text, src.parent, project_root)  # relocated-body File(...)
+        cpp_text, rp = _expand_file_macro(cpp_text, src.parent, project_root, embed)  # relocated-body File(...)
+        cpp_text = res_decls(rp) + cpp_text
         res_paths += rp
     cpp_text = _inject_unleak(cpp_text)
     cpp.write_bytes(cpp_text.encode("latin-1"))

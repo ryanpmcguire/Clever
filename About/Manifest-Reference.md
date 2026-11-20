@@ -158,6 +158,9 @@ Selected with `--config <name>`. Effects:
 - **Flag application — APPEND, not override:** a config's `defines` are unioned onto the
   target's; its `compile_flags` are concatenated **after** the target's; its `link_flags` are
   appended to exe targets; a `compiler` object is merged over the global compiler.
+- **`resources`:** `"disk"` (default: `File(...)` reads from disk at runtime, hot reload) or
+  `"embed"` (`File("literal")` bytes are compiled into each exe; see How-It-Works §7). Set it
+  on `release` for a binary that runs without the source tree.
 - **Per-target overrides:** a config's `targets` object is keyed by target name. The list
   fields `include_dirs`, `defines`, `compile_flags`, `depends`, `link_libraries`, and
   `link_flags` replace the base target field. Add `_add` to append instead, for example

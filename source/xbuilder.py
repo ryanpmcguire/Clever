@@ -44,15 +44,15 @@ def _transpile_worker(task):
     threads don't help; separate processes do."""
     from pathlib import Path
     from . import transpile as _tx
-    rel, repo, xpp, mhpp, parse_args, project_root, module_exts = task
+    rel, repo, xpp, mhpp, parse_args, project_root, module_exts, embed = task
     repo = Path(repo); xpp = Path(xpp)
     mhpp = {k: Path(v) for k, v in mhpp.items()}
     pr = Path(project_root) if project_root else None
     started = perf_counter()
     if is_module_source(rel, tuple(module_exts)):
-        _, cpp, res, syms = _tx.transpile(rel, repo, xpp, mhpp, parse_args)
+        _, cpp, res, syms = _tx.transpile(rel, repo, xpp, mhpp, parse_args, embed)
     else:
-        cpp, res, syms = _tx.transpile_impl(rel, repo, xpp, mhpp, pr)
+        cpp, res, syms = _tx.transpile_impl(rel, repo, xpp, mhpp, pr, embed)
     return rel, (str(cpp) if cpp else None), res, syms, perf_counter() - started
 
 
@@ -83,6 +83,8 @@ class XBuilder(Builder):
         self.prev = self._load_cache()
         self.cur = {"files": {}, "objs": {}}
         self._sha_cache: dict[str, str] = {}
+        # File("...") lowering, chosen by the config: "disk" or "embed".
+        self.embed = manifest.get("resources", "disk") == "embed"
 
     def _load_cache(self) -> dict:
         """The previous run's state. Transpiled files are reused only if the
@@ -220,7 +222,7 @@ class XBuilder(Builder):
             self.cpp_of[rel] = self.repo / rel if passthrough else self._cpp_path_for(rel)
             src_sha = self._sha(self.repo / rel)
             pa = (self._parse_args(self.target_of[rel]) + extra) if is_module else []
-            pa_sig = hashlib.sha256("\0".join(pa).encode()).hexdigest()[:16]
+            pa_sig = hashlib.sha256("\0".join(pa + (["<embed>"] if self.embed else [])).encode()).hexdigest()[:16]
             meta[rel] = (src_sha, pa_sig)
             prev = self.prev["files"].get(rel)
             cpp = self.cpp_of[rel]
@@ -248,7 +250,7 @@ class XBuilder(Builder):
                 self.cur["files"][rel] = prev  # unchanged: reuse artifacts + hashes
                 reused += 1
                 continue
-            tasks.append((rel, str(self.repo), str(self.xpp), mhpp_str, pa, project_root, self.module_exts))
+            tasks.append((rel, str(self.repo), str(self.xpp), mhpp_str, pa, project_root, self.module_exts, self.embed))
 
         if self.reporter is None:
             print(f"[1/3] Transpiling: {len(tasks)} changed, {reused} reused (-j{self.jobs})...")
@@ -272,7 +274,11 @@ class XBuilder(Builder):
                     "members": (syms or {}).get("members", []),
                     "hpp_sha": self._sha(hpp) if hpp else "",
                     "cpp_sha": self._sha(self.cpp_of[rel]),
-                    "res_deps": {p: self._sha(p) for p in (res or [])},
+                    # Disk mode returns no paths. Embed mode returns the embedded
+                    # files; their bytes live in the per-exe unit, not in this
+                    # file's output, so they are not re-transpile deps.
+                    "res_deps": {} if self.embed else {p: self._sha(p) for p in (res or [])},
+                    "embeds": list(res or []) if self.embed else [],
                 }
                 if self.reporter is not None:
                     self.reporter.work_done("transpile", rel, elapsed)
@@ -446,6 +452,57 @@ class XBuilder(Builder):
             }
         return True
 
+    # -- stage: embedded resources (embed mode) ----------------------------
+
+    def _resource_units(self) -> bool:
+        """Embed mode: give each exe ONE generated unit defining every resource
+        its sources (and its `depends`' sources) embed, each once, keyed by
+        res_key(path). Written only when its text changes; compiled when its
+        object is missing or older. Its object joins the exe's link through
+        `_generated_objects`."""
+        if not self.embed:
+            return True
+        by_name = {t["name"]: t for t in self.manifest["targets"]}
+        for t in self.manifest["targets"]:
+            if t["kind"] != "exe":
+                continue
+            names, stack = set(), [t["name"]]
+            while stack:
+                n = stack.pop()
+                if n in names or n not in by_name:
+                    continue
+                names.add(n)
+                stack += by_name[n].get("depends", [])
+            paths = {p for rel in self.rels if self.target_of[rel]["name"] in names
+                     for p in self.cur["files"].get(rel, {}).get("embeds", [])}
+            t["_generated_objects"] = []
+            if not paths:
+                continue
+            _, text = tx.generate_resource_units({tx.res_key(p): p for p in paths})
+            cpp = self.xpp / "_clever_res" / (t["name"] + ".res.cpp")
+            obj = self.xobj / t["name"] / "_clever_res.obj"
+            cpp.parent.mkdir(parents=True, exist_ok=True)
+            obj.parent.mkdir(parents=True, exist_ok=True)
+            data = text.encode("latin-1")
+            if not cpp.exists() or cpp.read_bytes() != data:
+                cpp.write_bytes(data)
+            t["_generated_objects"] = [str(obj)]
+            if obj.exists() and self._mtime(cpp) <= self._mtime(obj):
+                continue
+            cmd = [self.cxx, *super()._base_flags(t), "-x", "c++",
+                   "-c", str(cpp), "-o", str(obj)]
+            if self.reporter is None:
+                print(f"  RES  {t['name']}: {len(paths)} embedded resource(s)")
+            p = subprocess.run(cmd, capture_output=True, text=True, cwd=str(self.repo))
+            if p.returncode != 0:
+                output = (p.stdout + "\n" + p.stderr).strip()
+                if self.reporter is None:
+                    print(f"FAILED: {cpp}\n{output}")
+                else:
+                    self.reporter.failure("compile", str(cpp), output)
+                return False
+        return True
+
     # -- orchestration -----------------------------------------------------
 
     def build(self) -> bool:
@@ -468,7 +525,7 @@ class XBuilder(Builder):
             self.reporter.start_work("build", todo)
         results = self._run_pool(
             todo, lambda r: self._compile_classic(r, fsig(r), len(todo)))
-        if not all(results):
+        if not all(results) or not self._resource_units():
             self._save_cache()
             return False
         if self.reporter is not None:
@@ -494,6 +551,7 @@ class XBuilder(Builder):
             if (any(r in recompiled for r in t["sources"])
                     or any(d in planned for d in t.get("depends", []))
                     or any(self._mtime(self._obj(r)) > output_mtime for r in t["sources"])
+                    or any(self._mtime(o) > output_mtime for o in t.get("_generated_objects", []))
                     or any(dependency in targets_by_name and
                            self._mtime(self._target_output(targets_by_name[dependency])) > output_mtime
                            for dependency in t.get("depends", []))
@@ -508,7 +566,7 @@ class XBuilder(Builder):
             output_mtime = self._mtime(out)
             object_newer = any(
                 self._mtime(self._obj(r)) > output_mtime for r in t["sources"]
-            )
+            ) or any(self._mtime(o) > output_mtime for o in t.get("_generated_objects", []))
             dependency_newer = any(
                 dependency in targets_by_name and
                 self._mtime(self._target_output(targets_by_name[dependency])) > output_mtime

@@ -207,8 +207,10 @@ against `PROJECT_ROOT`, reads via the Win32 API, and caches the bytes for the pr
   rebuild to "pick up" a changed asset.
 - For resources to load at runtime, the manifest's **`PROJECT_ROOT` define must point at the
   tree that actually contains them** (and `./`-relative ones must sit beside their `.ixx`).
-- There is **no resource embedding / atlas** anymore (that system was removed). Don't look for
-  or regenerate a `Files.ixx`/atlas — it's gone. (A release/embed mode is planned but not wired.)
+- There is **no atlas** anymore. Don't look for or regenerate a `Files.ixx` — it's gone.
+  A config may set `"resources": "embed"` (typically `release`): `File("literal")` bytes are then
+  compiled into the exe (How-It-Works §7). Editing a resource then needs a rebuild of that config.
+  App assets must go through `File("...")` with a literal path to be embedded.
 - `Resource::FromFile` must NOT use `<fstream>` — that drags the whole C stdio/locale UCRT
   surface into the link. It uses Win32 (`CreateFileW`/`ReadFile`) on purpose; leave it that way.
 
